@@ -1,0 +1,312 @@
+import "./env.js";
+import { serve } from "@hono/node-server";
+import { Hono } from "hono";
+import { cors } from "hono/cors";
+import {
+  combosFor,
+  connectDb,
+  countsFor,
+  createUser,
+  getApiKeyForUser,
+  historyFor,
+  keyHistoryFor,
+  loginUser,
+  rotateApiKey,
+  summaryFor,
+  upsertDayCombos,
+  upsertDayCounts
+} from "./db.js";
+import { requireApiKey } from "./auth.js";
+
+const app = new Hono();
+const port = Number(process.env.PORT || 3847);
+
+app.use(
+  "*",
+  cors({
+    origin: "*",
+    allowHeaders: ["Content-Type", "Authorization", "X-Api-Key"],
+    allowMethods: ["GET", "POST", "OPTIONS"]
+  })
+);
+
+app.get("/", (c) =>
+  c.json({
+    service: "tappy-backend",
+    version: "1.1.0",
+    docs: {
+      signup: "POST /api/v1/signup",
+      login: "POST /api/v1/login",
+      health: "GET /api/health",
+      auth: "X-Api-Key / Bearer <api_key> / Bearer <session token>"
+    }
+  })
+);
+
+app.get("/api/health", (c) =>
+  c.json({
+    ok: true,
+    service: "tappy-backend",
+    version: "1.1.0"
+  })
+);
+
+function validateUsername(username) {
+  if (!username || username.length < 2 || username.length > 64) {
+    return "用户名长度需为 2–64 个字符";
+  }
+  if (!/^[a-zA-Z0-9_\-.]+$/.test(username)) {
+    return "用户名仅允许字母、数字以及 _ - .";
+  }
+  return null;
+}
+
+function validatePassword(password) {
+  if (!password || password.length < 6 || password.length > 128) {
+    return "密码长度需为 6–128 个字符";
+  }
+  return null;
+}
+
+/** Register with username + password → returns API key once. */
+app.post("/api/v1/signup", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const username = String(body.username || "").trim();
+  const password = String(body.password || "");
+  const email = body.email ? String(body.email).trim() : null;
+
+  const usernameError = validateUsername(username);
+  if (usernameError) {
+    return c.json({ error: "invalid_username", message: usernameError }, 400);
+  }
+  const passwordError = validatePassword(password);
+  if (passwordError) {
+    return c.json({ error: "invalid_password", message: passwordError }, 400);
+  }
+
+  try {
+    const user = await createUser(username, password, email);
+    return c.json({
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        createdAt: user.createdAt
+      },
+      api_key: user.apiKey,
+      token: user.token,
+      message: "注册成功。网页使用会话 token；API Key 全平台通用，登录后可再次查看。"
+    });
+  } catch (err) {
+    const message = err instanceof Error ? err.message : String(err);
+    if (message === "USERNAME_TAKEN") {
+      return c.json({ error: "username_taken", message: "用户名已被占用" }, 409);
+    }
+    return c.json({ error: "signup_failed", message: "注册失败，请稍后重试" }, 500);
+  }
+});
+
+/** Login with username + password → returns a JWT session token (API key unchanged). */
+app.post("/api/v1/login", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const username = String(body.username || "").trim();
+  const password = String(body.password || "");
+
+  if (!username || !password) {
+    return c.json({ error: "invalid_credentials", message: "请输入用户名和密码" }, 400);
+  }
+
+  try {
+    const user = await loginUser(username, password);
+    if (!user) {
+      return c.json({ error: "invalid_credentials", message: "用户名或密码错误" }, 401);
+    }
+    return c.json({
+      user: {
+        id: user.id,
+        username: user.username,
+        email: user.email,
+        api_key_prefix: user.apiKeyPrefix,
+        createdAt: user.createdAt
+      },
+      token: user.token,
+      message: "登录成功。网页使用会话 token；API Key 全平台通用。"
+    });
+  } catch (err) {
+    return c.json({ error: "login_failed", message: "登录失败，请稍后重试" }, 500);
+  }
+});
+
+const api = new Hono();
+api.use("*", requireApiKey);
+
+api.get("/users/current", (c) => {
+  const user = c.get("user");
+  return c.json({
+    id: user.id,
+    username: user.username,
+    email: user.email,
+    api_key_prefix: user.api_key_prefix,
+    created_at: user.created_at
+  });
+});
+
+api.get("/users/current/api_key", async (c) => {
+  const user = c.get("user");
+  const apiKey = await getApiKeyForUser(user.id);
+  if (!apiKey) {
+    return c.json(
+      {
+        error: "api_key_unavailable",
+        message: "旧账号尚未加密保存 Key，请重新生成一次后再查询"
+      },
+      404
+    );
+  }
+  return c.json({
+    api_key: apiKey,
+    api_key_prefix: user.api_key_prefix
+  });
+});
+
+api.post("/users/current/api_key/rotate", async (c) => {
+  const user = c.get("user");
+  const apiKey = await rotateApiKey(user.id);
+  return c.json({
+    api_key: apiKey,
+    message: "旧 Key 已失效。新 API Key 全平台通用，之后可随时再次查看。"
+  });
+});
+
+/** Client pushes absolute daily counts (WakaTime-like heartbeat batch). */
+api.post("/heartbeats", async (c) => {
+  const user = c.get("user");
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object") {
+    return c.json({ error: "invalid_body", message: "请求体无效" }, 400);
+  }
+
+  const day = String(body.day || "").trim();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    return c.json({ error: "invalid_day", message: "日期格式须为 YYYY-MM-DD" }, 400);
+  }
+
+  const rawKeys = body.keys;
+  if (rawKeys != null && !Array.isArray(rawKeys)) {
+    return c.json({ error: "invalid_keys", message: "按键数据格式无效" }, 400);
+  }
+
+  const keys = Array.isArray(rawKeys)
+    ? rawKeys
+        .map((item) => {
+          const row = item;
+          return {
+            keyCode: Number(row.keyCode ?? row.key_code),
+            keyName: String(row.keyName ?? row.key_name ?? ""),
+            count: Number(row.count)
+          };
+        })
+        .filter((k) => Number.isFinite(k.keyCode) && Number.isFinite(k.count) && k.count >= 0)
+    : [];
+
+  const rawCombos = body.combos;
+  if (rawCombos != null && !Array.isArray(rawCombos)) {
+    return c.json({ error: "invalid_combos", message: "组合键数据格式无效" }, 400);
+  }
+
+  const comboItems = Array.isArray(rawCombos)
+    ? rawCombos
+        .map((item) => {
+          const row = item;
+          return {
+            comboId: String(row.comboId ?? row.combo_id ?? "").trim(),
+            comboName: String(row.comboName ?? row.combo_name ?? ""),
+            count: Number(row.count)
+          };
+        })
+        .filter((c) => c.comboId && Number.isFinite(c.count) && c.count >= 0)
+    : [];
+
+  if (keys.length === 0 && comboItems.length === 0) {
+    return c.json({ error: "invalid_body", message: "缺少按键或组合键数据" }, 400);
+  }
+
+  if (keys.length > 0) {
+    await upsertDayCounts(user.id, day, keys);
+  }
+  if (comboItems.length > 0) {
+    await upsertDayCombos(user.id, day, comboItems);
+  }
+  const summary = await summaryFor(user.id, day, 10);
+  return c.json({
+    ok: true,
+    synced: keys.length,
+    synced_combos: comboItems.length,
+    summary
+  });
+});
+
+api.get("/summary", async (c) => {
+  const user = c.get("user");
+  const day = c.req.query("day") || todayISO();
+  const top = Number(c.req.query("top") || 10);
+  return c.json(await summaryFor(user.id, day, Number.isFinite(top) ? top : 10));
+});
+
+api.get("/combos", async (c) => {
+  const user = c.get("user");
+  const day = c.req.query("day") || todayISO();
+  const top = Number(c.req.query("top") || 20);
+  return c.json(await combosFor(user.id, day, Number.isFinite(top) ? top : 20));
+});
+
+api.get("/counts", async (c) => {
+  const user = c.get("user");
+  const day = c.req.query("day") || todayISO();
+  return c.json(await countsFor(user.id, day));
+});
+
+api.get("/history", async (c) => {
+  const user = c.get("user");
+  const to = c.req.query("to") || todayISO();
+  const from = c.req.query("from") || offsetDay(to, -29);
+  return c.json(await historyFor(user.id, from, to));
+});
+
+api.get("/key/:code/history", async (c) => {
+  const user = c.get("user");
+  const code = Number(c.req.param("code"));
+  if (!Number.isFinite(code)) {
+    return c.json({ error: "invalid_key", message: "按键编码无效" }, 400);
+  }
+  const to = c.req.query("to") || todayISO();
+  const from = c.req.query("from") || offsetDay(to, -29);
+  return c.json(await keyHistoryFor(user.id, code, from, to));
+});
+
+app.route("/api/v1", api);
+
+await connectDb();
+
+serve({ fetch: app.fetch, port, hostname: "0.0.0.0" }, (info) => {
+  console.log(`Tappy backend listening on http://0.0.0.0:${info.port}`);
+  console.log(`Health: http://127.0.0.1:${info.port}/api/health`);
+});
+
+function todayISO() {
+  const d = new Date();
+  const y = d.getFullYear();
+  const m = String(d.getMonth() + 1).padStart(2, "0");
+  const day = String(d.getDate()).padStart(2, "0");
+  return `${y}-${m}-${day}`;
+}
+
+function offsetDay(day, days) {
+  const [y, m, d] = day.split("-").map(Number);
+  const date = new Date(y, m - 1, d);
+  date.setDate(date.getDate() + days);
+  const yy = date.getFullYear();
+  const mm = String(date.getMonth() + 1).padStart(2, "0");
+  const dd = String(date.getDate()).padStart(2, "0");
+  return `${yy}-${mm}-${dd}`;
+}
