@@ -10,9 +10,13 @@ import {
   getApiKeyForUser,
   historyFor,
   keyHistoryFor,
+  listDevices,
   loginUser,
+  normalizeDeviceId,
+  pingDb,
   rotateApiKey,
   summaryFor,
+  touchDevice,
   upsertDayCombos,
   upsertDayCounts
 } from "./db.js";
@@ -33,23 +37,39 @@ app.use(
 app.get("/", (c) =>
   c.json({
     service: "tappy-backend",
-    version: "1.1.0",
+    version: "1.2.0",
     docs: {
       signup: "POST /api/v1/signup",
       login: "POST /api/v1/login",
       health: "GET /api/health",
+      devices: "GET /api/v1/devices",
       auth: "X-Api-Key / Bearer <api_key> / Bearer <session token>"
     }
   })
 );
 
-app.get("/api/health", (c) =>
-  c.json({
-    ok: true,
-    service: "tappy-backend",
-    version: "1.1.0"
-  })
-);
+app.get("/api/health", async (c) => {
+  const checkedAt = new Date().toISOString();
+  let database = "ok";
+  let dbLatencyMs = null;
+  try {
+    dbLatencyMs = await pingDb();
+  } catch {
+    database = "error";
+  }
+  const ok = database === "ok";
+  return c.json(
+    {
+      ok,
+      service: "tappy-backend",
+      version: "1.2.0",
+      database,
+      dbLatencyMs,
+      checkedAt
+    },
+    ok ? 200 : 503
+  );
+});
 
 function validateUsername(username) {
   if (!username || username.length < 2 || username.length > 64) {
@@ -178,6 +198,13 @@ api.post("/users/current/api_key/rotate", async (c) => {
   });
 });
 
+/** Optional ?device= filter. Empty → aggregate all devices. */
+function parseDeviceQuery(c) {
+  const raw = c.req.query("device") ?? c.req.query("deviceId");
+  if (raw == null || String(raw).trim() === "") return null;
+  return normalizeDeviceId(raw);
+}
+
 /** Client pushes absolute daily counts (WakaTime-like heartbeat batch). */
 api.post("/heartbeats", async (c) => {
   const user = c.get("user");
@@ -190,6 +217,22 @@ api.post("/heartbeats", async (c) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
     return c.json({ error: "invalid_day", message: "日期格式须为 YYYY-MM-DD" }, 400);
   }
+
+  let deviceId;
+  try {
+    deviceId = normalizeDeviceId(body.deviceId ?? body.device_id);
+  } catch {
+    return c.json(
+      {
+        error: "invalid_device_id",
+        message: "deviceId 仅允许字母、数字以及 . _ : -"
+      },
+      400
+    );
+  }
+
+  const deviceName = body.deviceName ?? body.device_name ?? null;
+  const platform = body.platform ?? null;
 
   const rawKeys = body.keys;
   if (rawKeys != null && !Array.isArray(rawKeys)) {
@@ -224,53 +267,89 @@ api.post("/heartbeats", async (c) => {
             count: Number(row.count)
           };
         })
-        .filter((c) => c.comboId && Number.isFinite(c.count) && c.count >= 0)
+        .filter((item) => item.comboId && Number.isFinite(item.count) && item.count >= 0)
     : [];
 
   if (keys.length === 0 && comboItems.length === 0) {
     return c.json({ error: "invalid_body", message: "缺少按键或组合键数据" }, 400);
   }
 
+  await touchDevice(user.id, deviceId, { deviceName, platform });
+
   if (keys.length > 0) {
-    await upsertDayCounts(user.id, day, keys);
+    await upsertDayCounts(user.id, day, keys, deviceId);
   }
   if (comboItems.length > 0) {
-    await upsertDayCombos(user.id, day, comboItems);
+    await upsertDayCombos(user.id, day, comboItems, deviceId);
   }
-  const summary = await summaryFor(user.id, day, 10);
+  const summary = await summaryFor(user.id, day, 10, deviceId);
   return c.json({
     ok: true,
+    deviceId,
     synced: keys.length,
     synced_combos: comboItems.length,
     summary
   });
 });
 
+api.get("/devices", async (c) => {
+  const user = c.get("user");
+  return c.json(await listDevices(user.id));
+});
+
 api.get("/summary", async (c) => {
   const user = c.get("user");
   const day = c.req.query("day") || todayISO();
   const top = Number(c.req.query("top") || 10);
-  return c.json(await summaryFor(user.id, day, Number.isFinite(top) ? top : 10));
+  let deviceId;
+  try {
+    deviceId = parseDeviceQuery(c);
+  } catch {
+    return c.json({ error: "invalid_device_id", message: "device 参数无效" }, 400);
+  }
+  return c.json(
+    await summaryFor(user.id, day, Number.isFinite(top) ? top : 10, deviceId)
+  );
 });
 
 api.get("/combos", async (c) => {
   const user = c.get("user");
   const day = c.req.query("day") || todayISO();
   const top = Number(c.req.query("top") || 20);
-  return c.json(await combosFor(user.id, day, Number.isFinite(top) ? top : 20));
+  let deviceId;
+  try {
+    deviceId = parseDeviceQuery(c);
+  } catch {
+    return c.json({ error: "invalid_device_id", message: "device 参数无效" }, 400);
+  }
+  return c.json(
+    await combosFor(user.id, day, Number.isFinite(top) ? top : 20, deviceId)
+  );
 });
 
 api.get("/counts", async (c) => {
   const user = c.get("user");
   const day = c.req.query("day") || todayISO();
-  return c.json(await countsFor(user.id, day));
+  let deviceId;
+  try {
+    deviceId = parseDeviceQuery(c);
+  } catch {
+    return c.json({ error: "invalid_device_id", message: "device 参数无效" }, 400);
+  }
+  return c.json(await countsFor(user.id, day, deviceId));
 });
 
 api.get("/history", async (c) => {
   const user = c.get("user");
   const to = c.req.query("to") || todayISO();
   const from = c.req.query("from") || offsetDay(to, -29);
-  return c.json(await historyFor(user.id, from, to));
+  let deviceId;
+  try {
+    deviceId = parseDeviceQuery(c);
+  } catch {
+    return c.json({ error: "invalid_device_id", message: "device 参数无效" }, 400);
+  }
+  return c.json(await historyFor(user.id, from, to, deviceId));
 });
 
 api.get("/key/:code/history", async (c) => {
@@ -281,7 +360,13 @@ api.get("/key/:code/history", async (c) => {
   }
   const to = c.req.query("to") || todayISO();
   const from = c.req.query("from") || offsetDay(to, -29);
-  return c.json(await keyHistoryFor(user.id, code, from, to));
+  let deviceId;
+  try {
+    deviceId = parseDeviceQuery(c);
+  } catch {
+    return c.json({ error: "invalid_device_id", message: "device 参数无效" }, 400);
+  }
+  return c.json(await keyHistoryFor(user.id, code, from, to, deviceId));
 });
 
 app.route("/api/v1", api);

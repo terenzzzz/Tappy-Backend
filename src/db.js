@@ -34,6 +34,64 @@ function combos() {
   return database.collection("daily_combo_counts");
 }
 
+function devices() {
+  if (!database) throw new Error("Database not connected");
+  return database.collection("devices");
+}
+
+/** Fallback device id for legacy clients / migrated rows. */
+export const DEFAULT_DEVICE_ID = "default";
+
+export function normalizeDeviceId(raw) {
+  const value = String(raw ?? "")
+    .trim()
+    .slice(0, 128);
+  if (!value) return DEFAULT_DEVICE_ID;
+  if (!/^[a-zA-Z0-9._:-]+$/.test(value)) {
+    throw new Error("INVALID_DEVICE_ID");
+  }
+  return value;
+}
+
+async function ensureIndexes() {
+  await users().createIndex({ username: 1 }, { unique: true });
+  await users().createIndex({ apiKeyHash: 1 }, { unique: true });
+
+  // Migrate pre-device rows so the new unique index can be created.
+  await counts().updateMany(
+    { deviceId: { $exists: false } },
+    { $set: { deviceId: DEFAULT_DEVICE_ID } }
+  );
+  await combos().updateMany(
+    { deviceId: { $exists: false } },
+    { $set: { deviceId: DEFAULT_DEVICE_ID } }
+  );
+
+  for (const name of ["userId_1_day_1_keyCode_1", "userId_1_day_1_comboId_1"]) {
+    try {
+      if (name.includes("keyCode")) await counts().dropIndex(name);
+      else await combos().dropIndex(name);
+    } catch {
+      // Index may already be gone on fresh installs / restarts.
+    }
+  }
+
+  await counts().createIndex(
+    { userId: 1, deviceId: 1, day: 1, keyCode: 1 },
+    { unique: true }
+  );
+  await counts().createIndex({ userId: 1, day: 1 });
+  await counts().createIndex({ userId: 1, deviceId: 1, day: 1 });
+  await combos().createIndex(
+    { userId: 1, deviceId: 1, day: 1, comboId: 1 },
+    { unique: true }
+  );
+  await combos().createIndex({ userId: 1, day: 1 });
+  await combos().createIndex({ userId: 1, deviceId: 1, day: 1 });
+  await devices().createIndex({ userId: 1, deviceId: 1 }, { unique: true });
+  await devices().createIndex({ userId: 1, lastSeenAt: -1 });
+}
+
 function toUserRow(doc) {
   return {
     id: doc._id,
@@ -51,14 +109,10 @@ export async function connectDb() {
   await client.connect();
   database = client.db(dbName);
 
-  await users().createIndex({ username: 1 }, { unique: true });
-  await users().createIndex({ apiKeyHash: 1 }, { unique: true });
-  await counts().createIndex({ userId: 1, day: 1, keyCode: 1 }, { unique: true });
-  await counts().createIndex({ userId: 1, day: 1 });
-  await combos().createIndex({ userId: 1, day: 1, comboId: 1 }, { unique: true });
-  await combos().createIndex({ userId: 1, day: 1 });
+  await ensureIndexes();
 
-  console.log(`MongoDB connected: ${uri} / ${dbName}`);
+  const safeUri = uri.replace(/\/\/([^:/@]+):([^@]+)@/, "//$1:***@");
+  console.log(`MongoDB connected: ${safeUri} / ${dbName}`);
   return database;
 }
 
@@ -68,6 +122,14 @@ export async function closeDb() {
     client = null;
     database = null;
   }
+}
+
+/** Ping MongoDB for health checks. Returns latency in ms or throws. */
+export async function pingDb() {
+  if (!database) throw new Error("Database not connected");
+  const started = Date.now();
+  await database.command({ ping: 1 });
+  return Date.now() - started;
 }
 
 export function hashApiKey(apiKey) {
@@ -230,8 +292,54 @@ export async function getApiKeyForUser(userId) {
   return decryptApiKey(doc.apiKeyEnc);
 }
 
-/** Absolute snapshot for a day. Uses MAX merge for multi-device. */
-export async function upsertDayCounts(userId, day, keys) {
+function deviceMatch(deviceId) {
+  return deviceId ? { deviceId } : {};
+}
+
+/** Upsert device metadata seen on heartbeat. */
+export async function touchDevice(userId, deviceId, meta = {}) {
+  const now = new Date().toISOString();
+  const deviceName =
+    meta.deviceName != null && String(meta.deviceName).trim()
+      ? String(meta.deviceName).trim().slice(0, 128)
+      : null;
+  const platform =
+    meta.platform != null && String(meta.platform).trim()
+      ? String(meta.platform).trim().slice(0, 64)
+      : null;
+
+  const $set = { userId, deviceId, lastSeenAt: now };
+  if (deviceName) $set.deviceName = deviceName;
+  if (platform) $set.platform = platform;
+
+  await devices().updateOne(
+    { userId, deviceId },
+    {
+      $set,
+      $setOnInsert: { createdAt: now }
+    },
+    { upsert: true }
+  );
+}
+
+export async function listDevices(userId) {
+  const rows = await devices()
+    .find({ userId })
+    .sort({ lastSeenAt: -1 })
+    .toArray();
+  return {
+    devices: rows.map((row) => ({
+      deviceId: row.deviceId,
+      deviceName: row.deviceName || null,
+      platform: row.platform || null,
+      lastSeenAt: row.lastSeenAt,
+      createdAt: row.createdAt
+    }))
+  };
+}
+
+/** Absolute snapshot for one device/day. Uses MAX within that device. */
+export async function upsertDayCounts(userId, day, keys, deviceId = DEFAULT_DEVICE_ID) {
   const now = new Date().toISOString();
   const ops = keys
     .filter((item) => Number.isFinite(item.count) && item.count >= 0)
@@ -240,11 +348,12 @@ export async function upsertDayCounts(userId, day, keys) {
       const keyName = item.keyName || `Key${item.keyCode}`;
       return {
         updateOne: {
-          filter: { userId, day, keyCode: item.keyCode },
+          filter: { userId, deviceId, day, keyCode: item.keyCode },
           update: [
             {
               $set: {
                 userId,
+                deviceId,
                 day,
                 keyCode: item.keyCode,
                 keyName,
@@ -264,8 +373,8 @@ export async function upsertDayCounts(userId, day, keys) {
   await counts().bulkWrite(ops, { ordered: false });
 }
 
-/** Absolute snapshot for shortcut chords. Uses MAX merge for multi-device. */
-export async function upsertDayCombos(userId, day, items) {
+/** Absolute snapshot for shortcut chords on one device/day. */
+export async function upsertDayCombos(userId, day, items, deviceId = DEFAULT_DEVICE_ID) {
   const now = new Date().toISOString();
   const ops = items
     .filter(
@@ -280,11 +389,12 @@ export async function upsertDayCombos(userId, day, items) {
       const comboName = item.comboName || comboId;
       return {
         updateOne: {
-          filter: { userId, day, comboId },
+          filter: { userId, deviceId, day, comboId },
           update: [
             {
               $set: {
                 userId,
+                deviceId,
                 day,
                 comboId,
                 comboName,
@@ -304,72 +414,134 @@ export async function upsertDayCombos(userId, day, items) {
   await combos().bulkWrite(ops, { ordered: false });
 }
 
-export async function combosFor(userId, day, top = 20) {
+export async function combosFor(userId, day, top = 20, deviceId = null) {
   const rows = await combos()
-    .find({ userId, day })
-    .sort({ count: -1 })
-    .limit(Math.max(1, top))
+    .aggregate([
+      { $match: { userId, day, ...deviceMatch(deviceId) } },
+      {
+        $group: {
+          _id: "$comboId",
+          comboName: { $last: "$comboName" },
+          count: { $sum: "$count" }
+        }
+      },
+      { $sort: { count: -1 } },
+      { $limit: Math.max(1, top) },
+      {
+        $project: {
+          _id: 0,
+          comboId: "$_id",
+          comboName: 1,
+          count: 1
+        }
+      }
+    ])
     .toArray();
   return {
     day,
+    deviceId: deviceId || null,
     total: rows.reduce((sum, row) => sum + row.count, 0),
-    combos: rows.map((row) => ({
-      comboId: row.comboId,
-      comboName: row.comboName,
-      count: row.count
-    }))
+    combos: rows
   };
 }
 
-export async function summaryFor(userId, day, top = 10) {
-  const rows = await counts().find({ userId, day }).toArray();
+export async function summaryFor(userId, day, top = 10, deviceId = null) {
+  const rows = await counts()
+    .aggregate([
+      { $match: { userId, day, ...deviceMatch(deviceId) } },
+      {
+        $group: {
+          _id: "$keyCode",
+          keyName: { $last: "$keyName" },
+          count: { $sum: "$count" }
+        }
+      },
+      { $sort: { count: -1 } },
+      {
+        $project: {
+          _id: 0,
+          keyCode: "$_id",
+          keyName: 1,
+          count: 1
+        }
+      }
+    ])
+    .toArray();
   const total = rows.reduce((sum, row) => sum + row.count, 0);
-  const topRows = [...rows]
-    .sort((a, b) => b.count - a.count)
-    .slice(0, top)
-    .map((row) => ({
-      keyCode: row.keyCode,
-      keyName: row.keyName,
-      count: row.count
-    }));
-  return { day, total, top: topRows };
+  return {
+    day,
+    deviceId: deviceId || null,
+    total,
+    top: rows.slice(0, Math.max(1, top))
+  };
 }
 
-export async function countsFor(userId, day) {
+export async function countsFor(userId, day, deviceId = null) {
   const rows = await counts()
-    .find({ userId, day })
-    .sort({ count: -1 })
+    .aggregate([
+      { $match: { userId, day, ...deviceMatch(deviceId) } },
+      {
+        $group: {
+          _id: "$keyCode",
+          keyName: { $last: "$keyName" },
+          count: { $sum: "$count" }
+        }
+      },
+      { $sort: { count: -1 } },
+      {
+        $project: {
+          _id: 0,
+          keyCode: "$_id",
+          keyName: 1,
+          count: 1
+        }
+      }
+    ])
     .toArray();
   return {
     day,
-    keys: rows.map((row) => ({
-      keyCode: row.keyCode,
-      keyName: row.keyName,
-      count: row.count
-    }))
+    deviceId: deviceId || null,
+    keys: rows
   };
 }
 
-export async function historyFor(userId, from, to) {
+export async function historyFor(userId, from, to, deviceId = null) {
   const days = await counts()
     .aggregate([
-      { $match: { userId, day: { $gte: from, $lte: to } } },
+      {
+        $match: {
+          userId,
+          day: { $gte: from, $lte: to },
+          ...deviceMatch(deviceId)
+        }
+      },
       { $group: { _id: "$day", total: { $sum: "$count" } } },
       { $project: { _id: 0, day: "$_id", total: 1 } },
       { $sort: { day: 1 } }
     ])
     .toArray();
-  return { from, to, days };
+  return { from, to, deviceId: deviceId || null, days };
 }
 
-export async function keyHistoryFor(userId, keyCode, from, to) {
+export async function keyHistoryFor(userId, keyCode, from, to, deviceId = null) {
   const rows = await counts()
-    .find({ userId, keyCode, day: { $gte: from, $lte: to } })
-    .sort({ day: 1 })
+    .aggregate([
+      {
+        $match: {
+          userId,
+          keyCode,
+          day: { $gte: from, $lte: to },
+          ...deviceMatch(deviceId)
+        }
+      },
+      { $group: { _id: "$day", count: { $sum: "$count" } } },
+      { $project: { _id: 0, day: "$_id", count: 1 } },
+      { $sort: { day: 1 } }
+    ])
     .toArray();
 
   const nameDoc = await counts()
-    .find({ userId, keyCode })
+    .find({ userId, keyCode, ...deviceMatch(deviceId) })
     .sort({ updatedAt: -1 })
     .limit(1)
     .next();
@@ -379,6 +551,7 @@ export async function keyHistoryFor(userId, keyCode, from, to) {
     keyName: nameDoc?.keyName ?? `Key${keyCode}`,
     from,
     to,
-    days: rows.map((row) => ({ day: row.day, count: row.count }))
+    deviceId: deviceId || null,
+    days: rows
   };
 }
