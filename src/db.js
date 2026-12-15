@@ -327,15 +327,52 @@ export async function listDevices(userId) {
     .find({ userId })
     .sort({ lastSeenAt: -1 })
     .toArray();
-  return {
-    devices: rows.map((row) => ({
-      deviceId: row.deviceId,
-      deviceName: row.deviceName || null,
-      platform: row.platform || null,
-      lastSeenAt: row.lastSeenAt,
-      createdAt: row.createdAt
-    }))
-  };
+
+  const byId = new Map(
+    rows.map((row) => [
+      row.deviceId,
+      {
+        deviceId: row.deviceId,
+        deviceName: row.deviceName || null,
+        platform: row.platform || null,
+        lastSeenAt: row.lastSeenAt || null,
+        createdAt: row.createdAt || null
+      }
+    ])
+  );
+
+  // Include device ids that only exist in count rows (e.g. migrated "default").
+  const seen = await counts()
+    .aggregate([
+      { $match: { userId } },
+      {
+        $group: {
+          _id: "$deviceId",
+          lastSeenAt: { $max: "$updatedAt" }
+        }
+      }
+    ])
+    .toArray();
+
+  for (const row of seen) {
+    const id = row._id || DEFAULT_DEVICE_ID;
+    if (byId.has(id)) continue;
+    byId.set(id, {
+      deviceId: id,
+      deviceName: id === DEFAULT_DEVICE_ID ? "未标注设备" : null,
+      platform: null,
+      lastSeenAt: row.lastSeenAt || null,
+      createdAt: null
+    });
+  }
+
+  const list = [...byId.values()].sort((a, b) => {
+    const at = a.lastSeenAt || "";
+    const bt = b.lastSeenAt || "";
+    return bt.localeCompare(at);
+  });
+
+  return { devices: list };
 }
 
 /** Absolute snapshot for one device/day. Uses MAX within that device. */
@@ -446,33 +483,51 @@ export async function combosFor(userId, day, top = 20, deviceId = null) {
 }
 
 export async function summaryFor(userId, day, top = 10, deviceId = null) {
-  const rows = await counts()
-    .aggregate([
-      { $match: { userId, day, ...deviceMatch(deviceId) } },
-      {
-        $group: {
-          _id: "$keyCode",
-          keyName: { $last: "$keyName" },
-          count: { $sum: "$count" }
+  const [rows, byDeviceRows] = await Promise.all([
+    counts()
+      .aggregate([
+        { $match: { userId, day, ...deviceMatch(deviceId) } },
+        {
+          $group: {
+            _id: "$keyCode",
+            keyName: { $last: "$keyName" },
+            count: { $sum: "$count" }
+          }
+        },
+        { $sort: { count: -1 } },
+        {
+          $project: {
+            _id: 0,
+            keyCode: "$_id",
+            keyName: 1,
+            count: 1
+          }
         }
-      },
-      { $sort: { count: -1 } },
-      {
-        $project: {
-          _id: 0,
-          keyCode: "$_id",
-          keyName: 1,
-          count: 1
-        }
-      }
-    ])
-    .toArray();
+      ])
+      .toArray(),
+    counts()
+      .aggregate([
+        { $match: { userId, day } },
+        {
+          $group: {
+            _id: "$deviceId",
+            total: { $sum: "$count" }
+          }
+        },
+        { $sort: { total: -1 } }
+      ])
+      .toArray()
+  ]);
   const total = rows.reduce((sum, row) => sum + row.count, 0);
   return {
     day,
     deviceId: deviceId || null,
     total,
-    top: rows.slice(0, Math.max(1, top))
+    top: rows.slice(0, Math.max(1, top)),
+    byDevice: byDeviceRows.map((row) => ({
+      deviceId: row._id || DEFAULT_DEVICE_ID,
+      total: row.total
+    }))
   };
 }
 
