@@ -45,5 +45,6 @@ export async function requireApiKey(c, next) {
     return c.json({ error: "invalid_credentials", message: "API Key 或会话无效" }, 401);
   }
   c.set("user", user);
+  c.set("authType", credential.startsWith("tpss_") ? "session" : "api_key");
   await next();
 }

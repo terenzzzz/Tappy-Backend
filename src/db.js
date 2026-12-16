@@ -34,6 +34,11 @@ function combos() {
   return database.collection("daily_combo_counts");
 }
 
+function clientAuthCodes() {
+  if (!database) throw new Error("Database not connected");
+  return database.collection("client_auth_codes");
+}
+
 function devices() {
   if (!database) throw new Error("Database not connected");
   return database.collection("devices");
@@ -108,6 +113,8 @@ async function ensureIndexes() {
   await combos().createIndex({ userId: 1, deviceId: 1, day: 1 });
   await devices().createIndex({ userId: 1, deviceId: 1 }, { unique: true });
   await devices().createIndex({ userId: 1, lastSeenAt: -1 });
+  // One-time desktop-client login codes expire on their own.
+  await clientAuthCodes().createIndex({ expiresAt: 1 }, { expireAfterSeconds: 0 });
   await users().createIndex(
     { leaderboardOptIn: 1 },
     { partialFilterExpression: { leaderboardOptIn: true } }
@@ -612,6 +619,68 @@ export async function historyFor(userId, from, to, deviceId = null) {
     ])
     .toArray();
   return { from, to, deviceId: deviceId || null, days };
+}
+
+const CLIENT_AUTH_TTL_MS = 60 * 1000;
+
+function sha256Hex(value) {
+  return createHash("sha256").update(value).digest("hex");
+}
+
+/** Only loopback http redirects are allowed (RFC 8252 native-app flow). */
+export function isLoopbackRedirect(raw) {
+  try {
+    const url = new URL(String(raw));
+    return (
+      url.protocol === "http:" &&
+      ["127.0.0.1", "localhost", "[::1]"].includes(url.hostname) &&
+      !url.username &&
+      !url.password &&
+      !url.hash
+    );
+  } catch {
+    return false;
+  }
+}
+
+/** Create a one-time code (60 s) bound to the redirect URI and PKCE challenge. */
+export async function createClientAuthCode(userId, { redirectUri, codeChallenge }) {
+  const code = randomBytes(32).toString("base64url");
+  const now = Date.now();
+  await clientAuthCodes().insertOne({
+    _id: sha256Hex(code),
+    userId,
+    redirectUri,
+    codeChallenge,
+    createdAt: new Date(now).toISOString(),
+    expiresAt: new Date(now + CLIENT_AUTH_TTL_MS)
+  });
+  return { code, expiresIn: CLIENT_AUTH_TTL_MS / 1000 };
+}
+
+/**
+ * Exchange a code for the account API key. The code is consumed on every attempt
+ * (success or failure), so it can never be brute-forced or replayed.
+ * Returns { apiKey, username } or { error }.
+ */
+export async function exchangeClientAuthCode({ code, codeVerifier, redirectUri }) {
+  const doc = await clientAuthCodes().findOneAndDelete({ _id: sha256Hex(String(code)) });
+  if (!doc || doc.expiresAt.getTime() < Date.now()) return { error: "invalid_code" };
+  if (doc.redirectUri !== redirectUri) return { error: "redirect_uri_mismatch" };
+
+  const expected = createHash("sha256")
+    .update(String(codeVerifier))
+    .digest("base64url");
+  const a = Buffer.from(expected);
+  const b = Buffer.from(doc.codeChallenge);
+  if (a.length !== b.length || !timingSafeEqual(a, b)) {
+    return { error: "invalid_verifier" };
+  }
+
+  const user = await users().findOne({ _id: doc.userId });
+  const apiKey = user ? await getApiKeyForUser(user._id) : null;
+  if (!user || !apiKey) return { error: "api_key_unavailable" };
+  return { apiKey, username: user.username, email: user.email ?? null };
 }
 
 export function getLeaderboardSettings(user) {

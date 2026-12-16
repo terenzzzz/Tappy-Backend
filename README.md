@@ -60,6 +60,8 @@ npm start
 | `POST` | `/api/v1/users/current/api_key/rotate` | 轮换 API Key |
 | `POST` | `/api/v1/users/current/leaderboard` | 设置排行榜偏好：`{"opt_in": bool, "anonymous": bool}`（可只传一项） |
 | `GET` | `/api/v1/leaderboard?period=day\|week&day=&limit=` | 排行榜（仅包含已加入的用户） |
+| `POST` | `/api/v1/client_auth` | 客户端登录授权·第 1 步（网页 `/connect` 调用，需会话 token） |
+| `POST` | `/api/v1/client_auth/exchange` | 客户端登录授权·第 2 步：用一次性 `code` 换 API Key（公开） |
 | `POST` | `/api/v1/heartbeats` | 上传某日按键 / 组合键次数快照（含 `deviceId`） |
 | `GET` | `/api/v1/devices` | 本账号已上报过的设备列表（含名称、平台、最近上报时间） |
 | `GET` | `/api/v1/summary?day=&device=` | 当日汇总（可按设备） |
@@ -121,6 +123,136 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
 - 总数为各键 `count` 之和（与 `summary.total` 同口径，不含组合键）；总数为 0 的用户不上榜。次数相同并列同一名次（1, 2, 2, 4）。
 - 匿名用户显示为稳定别名 `匿名用户 #XXXX`（由 `userId` 经 HMAC 派生，不可反推），非匿名显示用户名。响应**不含**任何用户 id。
 - `limit` 默认 50、最大 100；`me` 返回当前用户自己的名次（已加入且有数据时），即使不在前 N 名内。
+
+### 客户端网页登录（免复制 API Key）
+
+桌面客户端可以加一个「登录」按钮：打开浏览器登录，网页授权后自动把 API Key 交给客户端。采用 **本机回环回调 + PKCE**（[RFC 8252](https://datatracker.ietf.org/doc/html/rfc8252) / [RFC 7636](https://datatracker.ietf.org/doc/html/rfc7636)）。**原有的「手动粘贴 API Key」方式完全保留**，两种方式可并存，客户端建议在登录按钮旁保留「手动输入 API Key」入口。
+
+```
+客户端                              浏览器                               后端
+ │ 1. 随机生成 code_verifier / state，算出 code_challenge
+ │ 2. 在 127.0.0.1:<随机端口> 起临时 HTTP 服务，监听 /callback
+ │ 3. 打开浏览器 ──────────────────► https://tappy.terenzzzz.cn/connect?...
+ │                                   4. 未登录先登录；点「授权」 ──────► POST /api/v1/client_auth
+ │                                   5. ◄── redirect_url（含一次性 code）
+ │ ◄──────────── 6. 浏览器跳转 http://127.0.0.1:<端口>/callback?code=…&state=…
+ │ 7. 校验 state，用 code + code_verifier 换 Key ───────────────────► POST /api/v1/client_auth/exchange
+ │ 8. 保存 api_key，关闭临时服务，提示「已登录」
+```
+
+#### 第 1 步：客户端打开浏览器
+
+`GET https://tappy.terenzzzz.cn/connect`（用系统默认浏览器打开），查询参数：
+
+| 参数 | 必填 | 说明 |
+|------|------|------|
+| `redirect_uri` | 是 | 客户端本机回调地址，如 `http://127.0.0.1:51234/callback`。**只允许** `http` 且主机为 `127.0.0.1` / `localhost` / `[::1]`，不得带用户名密码或 `#fragment`；端口由客户端随机选取（可用 0 让系统分配后再读取） |
+| `state` | 是 | 客户端生成的随机串（8–256 字符），回调时原样带回，**客户端必须校验**，防 CSRF |
+| `code_challenge` | 是 | `base64url(SHA256(code_verifier))`，不带 `=` 填充，固定 43 字符 |
+| `code_challenge_method` | 是 | 固定为 `S256` |
+
+`code_verifier`：客户端生成的随机串，43–128 字符，字符集 `[A-Za-z0-9-._~]`（建议 32 字节随机数做 base64url，得 43 字符）。**只保存在客户端内存里，不要放进 URL。**
+
+#### 第 2 步：接收回调
+
+用户在网页点「授权」后，浏览器被重定向到：
+
+- 成功：`{redirect_uri}?code=<一次性授权码>&state=<原 state>`
+- 用户取消：`{redirect_uri}?error=access_denied&state=<原 state>`
+
+客户端的临时服务收到请求后：
+
+1. 校验 `state` 与第 1 步生成的一致，不一致则丢弃。
+2. 返回一个简单的 HTML 页面（如「登录成功，可以回到 Tappy 了」），浏览器里的页面就停在这里。
+3. 有 `error` 参数则结束流程；否则进入第 3 步。
+4. 收到一次回调后就关闭临时服务；建议设置 2–5 分钟总超时。
+
+授权码 `code` **60 秒内有效、只能使用一次**，并且绑定了 `redirect_uri` 与 `code_challenge`。
+
+#### 第 3 步：用 code 换 API Key
+
+`POST /api/v1/client_auth/exchange`（无需认证，`Content-Type: application/json`）
+
+```json
+{
+  "code": "<回调里的 code>",
+  "code_verifier": "<第 1 步生成的 code_verifier>",
+  "redirect_uri": "http://127.0.0.1:51234/callback"
+}
+```
+
+`redirect_uri` 须与第 1 步完全一致。成功返回 `200`：
+
+```json
+{ "api_key": "tp_xxx", "username": "alice", "email": "alice@example.com" }
+```
+
+拿到 `api_key` 后与手动粘贴的效果完全一样：保存到客户端本地配置，之后上报 `heartbeats` 时用 `X-Api-Key` 即可。`email` 旧账号可能为 `null`。
+
+错误响应（JSON，`error` 为机器可读码，`message` 为中文提示）：
+
+| HTTP | `error` | 含义 / 建议处理 |
+|------|---------|-----------------|
+| 400 | `invalid_request` | 缺少参数，或 `code_verifier` 长度不在 43–128 |
+| 400 | `invalid_code` | 授权码不存在、已过期（60 秒）或已被使用 → 提示用户重新点登录 |
+| 400 | `invalid_verifier` | `code_verifier` 与 `code_challenge` 不匹配 |
+| 400 | `redirect_uri_mismatch` | 与第 1 步的 `redirect_uri` 不一致 |
+| 409 | `api_key_unavailable` | 旧账号尚未保存可查看的 Key → 提示用户先到网页「账号设置」重新生成一次 API Key，或改用手动粘贴 |
+
+> 授权码**每次尝试都会被消耗**（无论成功与否），任何失败都需要让用户重新走一遍登录流程。
+
+#### 网页端 `POST /api/v1/client_auth`（仅供 `/connect` 页面使用，客户端不要调用）
+
+需要网页登录会话 token（`Authorization: Bearer tpss_…`），用 API Key 调用会返回 `403 session_required`。请求体 `redirect_uri` / `state` / `code_challenge` / `code_challenge_method`，成功返回 `{ "redirect_url": "...", "expires_in": 60 }`；`400 invalid_redirect_uri` / `invalid_state` / `invalid_code_challenge`，`409 api_key_unavailable`。
+
+#### 客户端伪代码（JavaScript，其他语言同理）
+
+```js
+import { createHash, randomBytes } from "node:crypto";
+import http from "node:http";
+
+const b64url = (buf) => buf.toString("base64url");
+const verifier = b64url(randomBytes(32));                        // 43 字符
+const challenge = b64url(createHash("sha256").update(verifier).digest());
+const state = b64url(randomBytes(16));
+
+const server = http.createServer(async (req, res) => {
+  const url = new URL(req.url, "http://127.0.0.1");
+  if (url.pathname !== "/callback") return res.writeHead(404).end();
+  res.writeHead(200, { "Content-Type": "text/html; charset=utf-8" });
+  res.end("<h2>登录成功，可以回到 Tappy 了</h2>");
+  server.close();
+  if (url.searchParams.get("state") !== state) return;           // 校验 state
+  if (url.searchParams.get("error")) return;                     // 用户取消
+  const r = await fetch("https://tappy.terenzzzz.cn/api/v1/client_auth/exchange", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({
+      code: url.searchParams.get("code"),
+      code_verifier: verifier,
+      redirect_uri: redirectUri
+    })
+  });
+  const { api_key, username } = await r.json();                  // 保存 api_key
+});
+
+let redirectUri;
+server.listen(0, "127.0.0.1", () => {
+  redirectUri = `http://127.0.0.1:${server.address().port}/callback`;
+  const q = new URLSearchParams({
+    redirect_uri: redirectUri, state,
+    code_challenge: challenge, code_challenge_method: "S256"
+  });
+  openInBrowser(`https://tappy.terenzzzz.cn/connect?${q}`);      // 系统默认浏览器
+});
+```
+
+#### 安全说明
+
+- API Key **从不出现在 URL 中**；浏览器地址栏和历史记录里只有一次性 `code`。
+- PKCE：即使本机其他进程抢先监听了回调端口截获 `code`，没有 `code_verifier` 也换不到 Key。
+- `redirect_uri` 只允许本机回环地址，网页授权需要用户明确点击「授权」。
+- 授权码数据存放在 `client_auth_codes` 集合，带 TTL 索引，过期自动清理。
 
 ### 账号规则
 

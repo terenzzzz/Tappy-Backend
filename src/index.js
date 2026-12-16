@@ -6,10 +6,13 @@ import {
   combosFor,
   connectDb,
   countsFor,
+  createClientAuthCode,
   createUser,
+  exchangeClientAuthCode,
   getApiKeyForUser,
   getLeaderboardSettings,
   historyFor,
+  isLoopbackRedirect,
   keyHistoryFor,
   leaderboardFor,
   listDevices,
@@ -47,6 +50,7 @@ app.get("/", (c) =>
       health: "GET /api/health",
       devices: "GET /api/v1/devices",
       leaderboard: "GET /api/v1/leaderboard?period=day|week",
+      client_auth: "POST /api/v1/client_auth/exchange",
       auth: "X-Api-Key / Bearer <api_key> / Bearer <session token>"
     }
   })
@@ -180,8 +184,104 @@ app.post("/api/v1/login", async (c) => {
   }
 });
 
+/**
+ * Desktop-client login (loopback + PKCE). Step 2: the client exchanges the one-time
+ * code for the account API key. Public on purpose; the code + PKCE verifier are the proof.
+ */
+app.post("/api/v1/client_auth/exchange", async (c) => {
+  const body = await c.req.json().catch(() => ({}));
+  const code = String(body.code || "");
+  const codeVerifier = String(body.code_verifier || "");
+  const redirectUri = String(body.redirect_uri || "");
+  if (!code || codeVerifier.length < 43 || codeVerifier.length > 128 || !redirectUri) {
+    return c.json(
+      { error: "invalid_request", message: "缺少 code / code_verifier / redirect_uri" },
+      400
+    );
+  }
+  const result = await exchangeClientAuthCode({ code, codeVerifier, redirectUri });
+  if (result.error === "api_key_unavailable") {
+    return c.json(
+      {
+        error: "api_key_unavailable",
+        message: "旧账号尚未加密保存 Key，请先在网页账号设置里重新生成一次 API Key"
+      },
+      409
+    );
+  }
+  if (result.error) {
+    return c.json(
+      { error: result.error, message: "授权码无效、已过期或已被使用，请重新登录" },
+      400
+    );
+  }
+  return c.json({
+    api_key: result.apiKey,
+    username: result.username,
+    email: result.email
+  });
+});
+
 const api = new Hono();
 api.use("*", requireApiKey);
+
+/**
+ * Desktop-client login, step 1 (called by the web /connect page after the user clicks
+ * "authorize"). Needs a web session token. Returns the loopback URL to redirect to.
+ */
+api.post("/client_auth", async (c) => {
+  if (c.get("authType") !== "session") {
+    return c.json(
+      { error: "session_required", message: "请使用网页登录会话授权客户端" },
+      403
+    );
+  }
+  const user = c.get("user");
+  const body = await c.req.json().catch(() => ({}));
+  const redirectUri = String(body.redirect_uri || "");
+  const state = String(body.state || "");
+  const codeChallenge = String(body.code_challenge || "");
+
+  if (!isLoopbackRedirect(redirectUri)) {
+    return c.json(
+      {
+        error: "invalid_redirect_uri",
+        message: "redirect_uri 仅允许 http://127.0.0.1 / localhost / [::1]"
+      },
+      400
+    );
+  }
+  if (state.length < 8 || state.length > 256) {
+    return c.json({ error: "invalid_state", message: "state 长度需为 8–256" }, 400);
+  }
+  if (body.code_challenge_method !== "S256" || !/^[A-Za-z0-9_-]{43}$/.test(codeChallenge)) {
+    return c.json(
+      {
+        error: "invalid_code_challenge",
+        message: "需提供 PKCE：code_challenge_method=S256，code_challenge 为 SHA-256 的 base64url（43 字符）"
+      },
+      400
+    );
+  }
+  if (!(await getApiKeyForUser(user.id))) {
+    return c.json(
+      {
+        error: "api_key_unavailable",
+        message: "旧账号尚未加密保存 Key，请先在账号设置里重新生成一次 API Key"
+      },
+      409
+    );
+  }
+
+  const { code, expiresIn } = await createClientAuthCode(user.id, {
+    redirectUri,
+    codeChallenge
+  });
+  const target = new URL(redirectUri);
+  target.searchParams.set("code", code);
+  target.searchParams.set("state", state);
+  return c.json({ redirect_url: target.toString(), expires_in: expiresIn });
+});
 
 api.get("/users/current", (c) => {
   const user = c.get("user");
