@@ -51,6 +51,7 @@ app.get("/", (c) =>
       devices: "GET /api/v1/devices",
       leaderboard: "GET /api/v1/leaderboard?period=day|week",
       client_auth: "POST /api/v1/client_auth/exchange",
+      release: "GET /api/v1/releases/latest?platform=windows|macos",
       auth: "X-Api-Key / Bearer <api_key> / Bearer <session token>"
     }
   })
@@ -78,6 +79,50 @@ app.get("/api/health", async (c) => {
     ok ? 200 : 503
   );
 });
+
+/** Public. Desktop clients compare this with their own version and prompt to download. */
+app.get("/api/v1/releases/latest", (c) => {
+  const platform = String(c.req.query("platform") || "").trim();
+  const release = releaseFor(platform);
+  if (!release) {
+    return c.json({ error: "unknown_platform", message: "platform 须为 windows 或 macos" }, 400);
+  }
+  if (!release.version || !release.url) {
+    return c.json({ error: "no_release", message: "尚未发布该平台的版本" }, 404);
+  }
+  if (!isReleaseVersion(release.version) || !isPublicHttpUrl(release.url)) {
+    return c.json({ error: "invalid_release", message: "版本号或下载地址无效" }, 500);
+  }
+  return c.json({
+    platform,
+    version: release.version,
+    url: release.url,
+    notes: release.notes.slice(0, 200)
+  });
+});
+
+function releaseFor(platform) {
+  const key = platform === "windows" ? "WINDOWS" : platform === "macos" ? "MACOS" : "";
+  if (!key) return null;
+  return {
+    version: String(process.env[`RELEASE_${key}_VERSION`] || "").trim(),
+    url: String(process.env[`RELEASE_${key}_URL`] || "").trim(),
+    notes: String(process.env[`RELEASE_${key}_NOTES`] || "").trim()
+  };
+}
+
+function isReleaseVersion(version) {
+  return /^\d+\.\d+\.\d+$/.test(version);
+}
+
+function isPublicHttpUrl(raw) {
+  try {
+    const url = new URL(raw);
+    return (url.protocol === "https:" || url.protocol === "http:") && Boolean(url.hostname);
+  } catch {
+    return false;
+  }
+}
 
 function validateUsername(username) {
   if (!username || username.length < 2 || username.length > 64) {
