@@ -53,8 +53,8 @@ npm start
 | 方法 | 路径 | 说明 |
 |------|------|------|
 | `GET` | `/api/health` | 健康检查 |
-| `POST` | `/api/v1/signup` | 注册（username + password） |
-| `POST` | `/api/v1/login` | 登录 |
+| `POST` | `/api/v1/signup` | 注册（email + username + password） |
+| `POST` | `/api/v1/login` | 登录（用户名或邮箱 + password） |
 | `GET` | `/api/v1/users/current` | 当前用户 |
 | `GET` | `/api/v1/users/current/api_key` | 查询当前 API Key（登录后可重复查看） |
 | `POST` | `/api/v1/users/current/api_key/rotate` | 轮换 API Key |
@@ -112,18 +112,39 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
 
 按键数据里出现、但 `devices` 集合中没有记录的设备 ID 也会列出（`lastSeenAt` 取其按键数据的最后更新时间）。
 
+### 账号规则
+
+注册（`POST /api/v1/signup`）：
+
+| 字段 | 规则 | 错误码 |
+|------|------|--------|
+| `username` | 2–64 个字符，仅字母、数字及 `_ - .` | `400 invalid_username` / `409 username_taken` |
+| `password` | 6–128 个字符，且至少含一个英文字母 | `400 invalid_password` |
+| `email` | **必填**，需为有效邮箱格式（最长 254）；**一个邮箱只能注册一个账号**，不区分大小写 | `400 invalid_email` / `409 email_taken` |
+
+- 邮箱唯一性依赖 `users.emailLower` 上的唯一（部分）索引。启动时会为已有用户补写 `emailLower`；若历史数据里存在重复邮箱，索引创建会失败并在日志里打印警告（服务照常启动，此时仅靠注册时的查重保证唯一）。
+- 旧账号可能没有邮箱，只能用用户名登录。
+
+登录（`POST /api/v1/login`）：`username` 字段既可填用户名，也可填邮箱（含 `@` 时按邮箱查找，不区分大小写；`account` 作为同义字段也可使用）。账号或密码错误统一返回 `401 invalid_credentials`「账号或密码错误」。
+
 ### 注册示例
 
 ```bash
 curl -s http://127.0.0.1:3847/api/v1/signup \
   -H 'Content-Type: application/json' \
-  -d '{"username":"alice","password":"secret123"}'
+  -d '{"email":"alice@example.com","username":"alice","password":"secret123"}'
 ```
 
 ### 登录示例
 
 ```bash
+# 用户名
 curl -s http://127.0.0.1:3847/api/v1/login \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice","password":"secret123"}'
+
+# 或邮箱
+curl -s http://127.0.0.1:3847/api/v1/login \
+  -H 'Content-Type: application/json' \
+  -d '{"username":"alice@example.com","password":"secret123"}'
 ```

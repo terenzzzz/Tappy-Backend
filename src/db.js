@@ -57,6 +57,24 @@ async function ensureIndexes() {
   await users().createIndex({ username: 1 }, { unique: true });
   await users().createIndex({ apiKeyHash: 1 }, { unique: true });
 
+  // One account per email (case-insensitive). Legacy rows are backfilled; if the
+  // legacy data already contains duplicate emails, the index is skipped with a warning.
+  await users().updateMany(
+    { email: { $type: "string" }, emailLower: { $exists: false } },
+    [{ $set: { emailLower: { $toLower: { $trim: { input: "$email" } } } } }]
+  );
+  try {
+    await users().createIndex(
+      { emailLower: 1 },
+      { unique: true, partialFilterExpression: { emailLower: { $type: "string" } } }
+    );
+  } catch (err) {
+    console.warn(
+      "Could not create unique email index (duplicate legacy emails?):",
+      err instanceof Error ? err.message : err
+    );
+  }
+
   // Migrate pre-device rows so the new unique index can be created.
   await counts().updateMany(
     { deviceId: { $exists: false } },
@@ -219,12 +237,18 @@ export async function createUser(username, password, email) {
   const apiKey = generateApiKey();
   const now = new Date().toISOString();
   const passwordHash = await hashPassword(password);
+  const emailLower = email ? String(email).trim().toLowerCase() : null;
+
+  if (emailLower && (await users().findOne({ emailLower }, { projection: { _id: 1 } }))) {
+    throw new Error("EMAIL_TAKEN");
+  }
 
   try {
     await users().insertOne({
       _id: id,
       username,
       email: email ?? null,
+      ...(emailLower ? { emailLower } : {}),
       passwordHash,
       apiKeyHash: hashApiKey(apiKey),
       apiKeyPrefix: apiKey.slice(0, 10),
@@ -234,7 +258,7 @@ export async function createUser(username, password, email) {
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
     if (message.includes("E11000") || message.includes("duplicate")) {
-      throw new Error("USERNAME_TAKEN");
+      throw new Error(message.includes("emailLower") ? "EMAIL_TAKEN" : "USERNAME_TAKEN");
     }
     throw err;
   }
@@ -249,8 +273,11 @@ export async function createUser(username, password, email) {
   };
 }
 
-export async function loginUser(username, password) {
-  const doc = await users().findOne({ username });
+/** `account` is a username or (if it contains "@") an email address. */
+export async function loginUser(account, password) {
+  const doc = account.includes("@")
+    ? await users().findOne({ emailLower: account.toLowerCase() })
+    : await users().findOne({ username: account });
   if (!doc) return null;
   const ok = await verifyPassword(password, doc.passwordHash);
   if (!ok) return null;

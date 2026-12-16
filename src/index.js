@@ -85,6 +85,17 @@ function validatePassword(password) {
   if (!password || password.length < 6 || password.length > 128) {
     return "密码长度需为 6–128 个字符";
   }
+  if (!/[a-zA-Z]/.test(password)) {
+    return "密码需至少包含一个英文字母";
+  }
+  return null;
+}
+
+function validateEmail(email) {
+  if (!email) return "请输入邮箱";
+  if (email.length > 254 || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email)) {
+    return "邮箱格式不正确";
+  }
   return null;
 }
 
@@ -93,7 +104,7 @@ app.post("/api/v1/signup", async (c) => {
   const body = await c.req.json().catch(() => ({}));
   const username = String(body.username || "").trim();
   const password = String(body.password || "");
-  const email = body.email ? String(body.email).trim() : null;
+  const email = String(body.email || "").trim();
 
   const usernameError = validateUsername(username);
   if (usernameError) {
@@ -102,6 +113,10 @@ app.post("/api/v1/signup", async (c) => {
   const passwordError = validatePassword(password);
   if (passwordError) {
     return c.json({ error: "invalid_password", message: passwordError }, 400);
+  }
+  const emailError = validateEmail(email);
+  if (emailError) {
+    return c.json({ error: "invalid_email", message: emailError }, 400);
   }
 
   try {
@@ -122,6 +137,9 @@ app.post("/api/v1/signup", async (c) => {
     if (message === "USERNAME_TAKEN") {
       return c.json({ error: "username_taken", message: "用户名已被占用" }, 409);
     }
+    if (message === "EMAIL_TAKEN") {
+      return c.json({ error: "email_taken", message: "该邮箱已被注册" }, 409);
+    }
     return c.json({ error: "signup_failed", message: "注册失败，请稍后重试" }, 500);
   }
 });
@@ -129,17 +147,18 @@ app.post("/api/v1/signup", async (c) => {
 /** Login with username + password → returns a JWT session token (API key unchanged). */
 app.post("/api/v1/login", async (c) => {
   const body = await c.req.json().catch(() => ({}));
-  const username = String(body.username || "").trim();
+  // Accept a username or an email in the `username` field (`account` is an alias).
+  const account = String(body.username || body.account || "").trim();
   const password = String(body.password || "");
 
-  if (!username || !password) {
-    return c.json({ error: "invalid_credentials", message: "请输入用户名和密码" }, 400);
+  if (!account || !password) {
+    return c.json({ error: "invalid_credentials", message: "请输入用户名或邮箱和密码" }, 400);
   }
 
   try {
-    const user = await loginUser(username, password);
+    const user = await loginUser(account, password);
     if (!user) {
-      return c.json({ error: "invalid_credentials", message: "用户名或密码错误" }, 401);
+      return c.json({ error: "invalid_credentials", message: "账号或密码错误" }, 401);
     }
     return c.json({
       user: {
