@@ -59,7 +59,7 @@ npm start
 | `GET` | `/api/v1/users/current/api_key` | 查询当前 API Key（登录后可重复查看） |
 | `POST` | `/api/v1/users/current/api_key/rotate` | 轮换 API Key |
 | `POST` | `/api/v1/heartbeats` | 上传某日按键 / 组合键次数快照（含 `deviceId`） |
-| `GET` | `/api/v1/devices` | 本账号已上报过的设备列表 |
+| `GET` | `/api/v1/devices` | 本账号已上报过的设备列表（含名称、平台、最近上报时间） |
 | `GET` | `/api/v1/summary?day=&device=` | 当日汇总（可按设备） |
 | `GET` | `/api/v1/counts?day=&device=` | 全键计数 |
 | `GET` | `/api/v1/combos?day=&device=` | 组合键统计 |
@@ -82,9 +82,35 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
   }'
 ```
 
-- `deviceId`：可选；省略时记为 `default`（兼容旧客户端）
-- `deviceName` / `platform`：可选元数据，用于设备列表展示
+- `deviceId`：可选；省略 / 为空时记为 `default`（兼容旧客户端）。仅允许字母、数字及 `. _ : -`，最长 128 字符，否则返回 `400 invalid_device_id`（**不会**回退为 `default`）
+- `deviceName` / `platform`：可选元数据，用于设备列表展示。`platform` 约定为 `macos` / `windows` / `linux`。未携带时不会清空已保存的值
 - 同设备同日仍按绝对快照 + `$max` 合并；跨设备查询默认 `$sum`
+
+### 设备
+
+- 服务端**不识别**设备，设备 ID、名称、平台均由客户端上报；`deviceId` 由客户端首次运行时在本机生成并持久化。重装系统或清除配置会被当作新设备。
+- 每次 `heartbeats` 会按「账号 + `deviceId`」更新 `devices` 集合，并把 `lastSeenAt` 设为**服务端收到请求的时间**。
+- 存储：`daily_key_counts` / `daily_combo_counts` 的唯一键为 `userId + deviceId + day + 键`，不同设备互不覆盖。
+- `default` 来源：旧客户端不带 `deviceId` 的上报，以及启动时对没有 `deviceId` 字段的历史行做的迁移。设备列表中没有名称的 `default` 显示为「未知设备」。
+- 把 `default` 数据归到某台真实设备需手工迁移（改写对应行的 `deviceId`）。同一天两边都有数据时不要直接相加：旧快照通常已包含在新设备的快照里，应按 `$max` 合并。
+
+`GET /api/v1/devices` 返回示例：
+
+```json
+{
+  "devices": [
+    {
+      "deviceId": "mac-uuid-xxxx",
+      "deviceName": "Terenz Mac Studio",
+      "platform": "macos",
+      "lastSeenAt": "2026-12-16T01:07:47.900Z",
+      "createdAt": "2026-12-16T00:57:13.055Z"
+    }
+  ]
+}
+```
+
+按键数据里出现、但 `devices` 集合中没有记录的设备 ID 也会列出（`lastSeenAt` 取其按键数据的最后更新时间）。
 
 ### 注册示例
 
