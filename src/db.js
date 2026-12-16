@@ -333,7 +333,9 @@ export async function listDevices(userId) {
       row.deviceId,
       {
         deviceId: row.deviceId,
-        deviceName: row.deviceName || null,
+        deviceName:
+          row.deviceName ||
+          (row.deviceId === DEFAULT_DEVICE_ID ? "未知设备" : null),
         platform: row.platform || null,
         lastSeenAt: row.lastSeenAt || null,
         createdAt: row.createdAt || null
@@ -359,7 +361,7 @@ export async function listDevices(userId) {
     if (byId.has(id)) continue;
     byId.set(id, {
       deviceId: id,
-      deviceName: id === DEFAULT_DEVICE_ID ? "未标注设备" : null,
+      deviceName: id === DEFAULT_DEVICE_ID ? "未知设备" : null,
       platform: null,
       lastSeenAt: row.lastSeenAt || null,
       createdAt: null
