@@ -58,6 +58,8 @@ npm start
 | `GET` | `/api/v1/users/current` | 当前用户 |
 | `GET` | `/api/v1/users/current/api_key` | 查询当前 API Key（登录后可重复查看） |
 | `POST` | `/api/v1/users/current/api_key/rotate` | 轮换 API Key |
+| `POST` | `/api/v1/users/current/leaderboard` | 设置排行榜偏好：`{"opt_in": bool, "anonymous": bool}`（可只传一项） |
+| `GET` | `/api/v1/leaderboard?period=day\|week&day=&limit=` | 排行榜（仅包含已加入的用户） |
 | `POST` | `/api/v1/heartbeats` | 上传某日按键 / 组合键次数快照（含 `deviceId`） |
 | `GET` | `/api/v1/devices` | 本账号已上报过的设备列表（含名称、平台、最近上报时间） |
 | `GET` | `/api/v1/summary?day=&device=` | 当日汇总（可按设备） |
@@ -111,6 +113,14 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
 ```
 
 按键数据里出现、但 `devices` 集合中没有记录的设备 ID 也会列出（`lastSeenAt` 取其按键数据的最后更新时间）。
+
+### 排行榜
+
+- **默认不参与**：用户需主动 `opt_in: true` 才会出现在榜单；`anonymous` 默认为 `true`。偏好存放在 `users.leaderboardOptIn` / `users.leaderboardAnonymous`，`GET /api/v1/users/current` 会在 `leaderboard` 字段里返回。
+- `period=day`（默认）统计 `day` 当天；`period=week` 统计以 `day` 结尾的最近 7 天（含当天）。`day` 省略时取服务器今天，网页端会传浏览器本地日期以与上报的 `day` 对齐。
+- 总数为各键 `count` 之和（与 `summary.total` 同口径，不含组合键）；总数为 0 的用户不上榜。次数相同并列同一名次（1, 2, 2, 4）。
+- 匿名用户显示为稳定别名 `匿名用户 #XXXX`（由 `userId` 经 HMAC 派生，不可反推），非匿名显示用户名。响应**不含**任何用户 id。
+- `limit` 默认 50、最大 100；`me` 返回当前用户自己的名次（已加入且有数据时），即使不在前 N 名内。
 
 ### 账号规则
 

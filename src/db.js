@@ -108,6 +108,10 @@ async function ensureIndexes() {
   await combos().createIndex({ userId: 1, deviceId: 1, day: 1 });
   await devices().createIndex({ userId: 1, deviceId: 1 }, { unique: true });
   await devices().createIndex({ userId: 1, lastSeenAt: -1 });
+  await users().createIndex(
+    { leaderboardOptIn: 1 },
+    { partialFilterExpression: { leaderboardOptIn: true } }
+  );
 }
 
 function toUserRow(doc) {
@@ -117,7 +121,10 @@ function toUserRow(doc) {
     email: doc.email,
     api_key_hash: doc.apiKeyHash,
     api_key_prefix: doc.apiKeyPrefix,
-    created_at: doc.createdAt
+    created_at: doc.createdAt,
+    // Leaderboard is strictly opt-in; anonymous defaults to on.
+    leaderboard_opt_in: doc.leaderboardOptIn === true,
+    leaderboard_anonymous: doc.leaderboardAnonymous !== false
   };
 }
 
@@ -605,6 +612,99 @@ export async function historyFor(userId, from, to, deviceId = null) {
     ])
     .toArray();
   return { from, to, deviceId: deviceId || null, days };
+}
+
+export function getLeaderboardSettings(user) {
+  return {
+    opt_in: Boolean(user.leaderboard_opt_in),
+    anonymous: user.leaderboard_anonymous !== false
+  };
+}
+
+/** Update leaderboard preferences. Only provided (boolean) fields are changed. */
+export async function setLeaderboardSettings(userId, { optIn, anonymous } = {}) {
+  const $set = {};
+  if (typeof optIn === "boolean") $set.leaderboardOptIn = optIn;
+  if (typeof anonymous === "boolean") $set.leaderboardAnonymous = anonymous;
+  if (Object.keys($set).length > 0) {
+    await users().updateOne({ _id: userId }, { $set });
+  }
+  const doc = await users().findOne({ _id: userId });
+  return {
+    opt_in: doc?.leaderboardOptIn === true,
+    anonymous: doc?.leaderboardAnonymous !== false
+  };
+}
+
+/** Stable, non-reversible alias for anonymous users, e.g. "匿名用户 #A3F9". */
+function anonymousAlias(userId) {
+  const tag = createHmac("sha256", jwtSecret)
+    .update(`leaderboard-alias:${userId}`)
+    .digest("hex")
+    .slice(0, 4)
+    .toUpperCase();
+  return `匿名用户 #${tag}`;
+}
+
+/**
+ * Keystroke totals over [from, to] across opted-in users only.
+ * Never exposes user ids; anonymous users get a stable alias instead of their username.
+ */
+export async function leaderboardFor(from, to, meId, limit = 50) {
+  const participants = await users()
+    .find(
+      { leaderboardOptIn: true },
+      { projection: { _id: 1, username: 1, leaderboardAnonymous: 1 } }
+    )
+    .toArray();
+
+  const empty = { from, to, participants: 0, entries: [], me: null };
+  if (participants.length === 0) return empty;
+
+  const totals = await counts()
+    .aggregate([
+      {
+        $match: {
+          userId: { $in: participants.map((p) => p._id) },
+          day: { $gte: from, $lte: to }
+        }
+      },
+      { $group: { _id: "$userId", total: { $sum: "$count" } } },
+      { $match: { total: { $gt: 0 } } }
+    ])
+    .toArray();
+
+  const byId = new Map(participants.map((p) => [p._id, p]));
+  const ranked = totals
+    .map((row) => ({ userId: row._id, total: row.total }))
+    .sort((a, b) => b.total - a.total || (a.userId < b.userId ? -1 : 1));
+
+  // Standard competition ranking: equal totals share a rank (1, 2, 2, 4).
+  let lastTotal = null;
+  let lastRank = 0;
+  const rows = ranked.map((row, index) => {
+    const rank = row.total === lastTotal ? lastRank : index + 1;
+    lastTotal = row.total;
+    lastRank = rank;
+    const p = byId.get(row.userId);
+    const anonymous = p.leaderboardAnonymous !== false;
+    return {
+      rank,
+      name: anonymous ? anonymousAlias(row.userId) : p.username,
+      anonymous,
+      total: row.total,
+      isMe: row.userId === meId
+    };
+  });
+
+  const cap = Math.max(1, Math.min(100, Math.floor(limit) || 50));
+  return {
+    from,
+    to,
+    participants: rows.length,
+    entries: rows.slice(0, cap),
+    me: rows.find((r) => r.isMe) || null
+  };
 }
 
 export async function keyHistoryFor(userId, keyCode, from, to, deviceId = null) {

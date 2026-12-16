@@ -8,13 +8,16 @@ import {
   countsFor,
   createUser,
   getApiKeyForUser,
+  getLeaderboardSettings,
   historyFor,
   keyHistoryFor,
+  leaderboardFor,
   listDevices,
   loginUser,
   normalizeDeviceId,
   pingDb,
   rotateApiKey,
+  setLeaderboardSettings,
   summaryFor,
   touchDevice,
   upsertDayCombos,
@@ -43,6 +46,7 @@ app.get("/", (c) =>
       login: "POST /api/v1/login",
       health: "GET /api/health",
       devices: "GET /api/v1/devices",
+      leaderboard: "GET /api/v1/leaderboard?period=day|week",
       auth: "X-Api-Key / Bearer <api_key> / Bearer <session token>"
     }
   })
@@ -186,7 +190,48 @@ api.get("/users/current", (c) => {
     username: user.username,
     email: user.email,
     api_key_prefix: user.api_key_prefix,
-    created_at: user.created_at
+    created_at: user.created_at,
+    leaderboard: getLeaderboardSettings(user)
+  });
+});
+
+/** Leaderboard preferences: opt-in (default off) and anonymous display (default on). */
+api.post("/users/current/leaderboard", async (c) => {
+  const user = c.get("user");
+  const body = await c.req.json().catch(() => null);
+  if (!body || typeof body !== "object") {
+    return c.json({ error: "invalid_body", message: "请求体无效" }, 400);
+  }
+  const optIn = body.opt_in ?? body.optIn;
+  const anonymous = body.anonymous;
+  const valid = (v) => v === undefined || typeof v === "boolean";
+  if (!valid(optIn) || !valid(anonymous) || (optIn === undefined && anonymous === undefined)) {
+    return c.json(
+      { error: "invalid_settings", message: "opt_in / anonymous 须为布尔值，且至少提供一项" },
+      400
+    );
+  }
+  return c.json({ leaderboard: await setLeaderboardSettings(user.id, { optIn, anonymous }) });
+});
+
+/** period=day (default) | week (last 7 days incl. `day`). Only opted-in users appear. */
+api.get("/leaderboard", async (c) => {
+  const user = c.get("user");
+  const period = c.req.query("period") || "day";
+  if (period !== "day" && period !== "week") {
+    return c.json({ error: "invalid_period", message: "period 须为 day 或 week" }, 400);
+  }
+  const day = c.req.query("day") || todayISO();
+  if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
+    return c.json({ error: "invalid_day", message: "日期格式须为 YYYY-MM-DD" }, 400);
+  }
+  const limit = Number(c.req.query("limit") || 50);
+  const from = period === "week" ? offsetDay(day, -6) : day;
+  const result = await leaderboardFor(from, day, user.id, Number.isFinite(limit) ? limit : 50);
+  return c.json({
+    period,
+    ...result,
+    leaderboard: getLeaderboardSettings(user)
   });
 });
 
