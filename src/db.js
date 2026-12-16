@@ -491,7 +491,7 @@ export async function combosFor(userId, day, top = 20, deviceId = null) {
           count: { $sum: "$count" }
         }
       },
-      { $sort: { count: -1 } },
+      { $sort: { count: -1, _id: 1 } },
       { $limit: Math.max(1, top) },
       {
         $project: {
@@ -523,7 +523,7 @@ export async function summaryFor(userId, day, top = 10, deviceId = null) {
             count: { $sum: "$count" }
           }
         },
-        { $sort: { count: -1 } },
+        { $sort: { count: -1, _id: 1 } },
         {
           $project: {
             _id: 0,
@@ -543,7 +543,7 @@ export async function summaryFor(userId, day, top = 10, deviceId = null) {
             total: { $sum: "$count" }
           }
         },
-        { $sort: { total: -1 } }
+        { $sort: { total: -1, _id: 1 } }
       ])
       .toArray()
   ]);
@@ -571,7 +571,7 @@ export async function countsFor(userId, day, deviceId = null) {
           count: { $sum: "$count" }
         }
       },
-      { $sort: { count: -1 } },
+      { $sort: { count: -1, _id: 1 } },
       {
         $project: {
           _id: 0,
