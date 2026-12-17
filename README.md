@@ -62,13 +62,15 @@ npm start
 | `GET` | `/api/v1/leaderboard?period=day\|week&day=&limit=` | 排行榜（仅包含已加入的用户） |
 | `POST` | `/api/v1/client_auth` | 客户端登录授权·第 1 步（网页 `/connect` 调用，需会话 token） |
 | `POST` | `/api/v1/client_auth/exchange` | 客户端登录授权·第 2 步：用一次性 `code` 换 API Key（公开） |
-| `POST` | `/api/v1/heartbeats` | 上传某日按键 / 组合键次数快照（含 `deviceId`） |
+| `POST` | `/api/v1/heartbeats` | 上传某日按键 / 组合键 / 鼠标快照（含 `deviceId`） |
 | `GET` | `/api/v1/devices` | 本账号已上报过的设备列表（含名称、平台、最近上报时间） |
 | `GET` | `/api/v1/summary?day=&device=` | 当日汇总（可按设备） |
 | `GET` | `/api/v1/counts?day=&device=` | 全键计数 |
 | `GET` | `/api/v1/combos?day=&device=` | 组合键统计 |
 | `GET` | `/api/v1/history?from=&to=&device=` | 按日趋势 |
 | `GET` | `/api/v1/key/:code/history` | 单键历史（支持 `?device=`） |
+| `GET` | `/api/v1/mouse?day=&device=` | 当日鼠标统计（点击 / 滚轮 / 移动距离，含各设备拆分） |
+| `GET` | `/api/v1/mouse/history?from=&to=&device=` | 鼠标按日趋势 |
 
 ### Heartbeat 示例
 
@@ -86,9 +88,46 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
   }'
 ```
 
+- `mouse`：可选，当日鼠标**绝对累计值**（见下方「鼠标统计」）；`keys` / `combos` / `mouse` 至少要有一项
 - `deviceId`：可选；省略 / 为空时记为 `default`（兼容旧客户端）。仅允许字母、数字及 `. _ : -`，最长 128 字符，否则返回 `400 invalid_device_id`（**不会**回退为 `default`）
 - `deviceName` / `platform`：可选元数据，用于设备列表展示。`platform` 约定为 `macos` / `windows` / `linux`。未携带时不会清空已保存的值
 - 同设备同日仍按绝对快照 + `$max` 合并；跨设备查询默认 `$sum`
+
+### 鼠标统计
+
+心跳里可附带可选的 `mouse` 对象，各字段均可省略，只更新提供的字段：
+
+```json
+{
+  "day": "2026-12-17",
+  "deviceId": "mac-uuid-xxxx",
+  "mouse": {
+    "clicks": { "left": 1200, "right": 80, "middle": 5, "other": 12 },
+    "scroll": { "up": 3000, "down": 3400 },
+    "distancePx": 5230000
+  }
+}
+```
+
+- 数值必须是非负数，否则返回 `400 invalid_mouse`；小数会向下取整。`distance_px` 也可作为 `distancePx` 的别名。
+- 存储在 `daily_mouse_stats`，唯一键 `userId + deviceId + day`；同设备同日按字段取 `$max`，较小的旧快照不会回退；跨设备查询求和。
+- 只保存聚合计数，**不保存**点击坐标或移动轨迹。
+- 响应里 `synced_mouse` 表示本次是否写入了鼠标数据。
+
+`GET /api/v1/mouse?day=&device=` 返回示例：
+
+```json
+{
+  "day": "2026-12-17",
+  "deviceId": null,
+  "clicks": { "left": 1200, "right": 80, "middle": 5, "other": 12, "total": 1297 },
+  "scroll": { "up": 3000, "down": 3400, "total": 6400 },
+  "distancePx": 5230000,
+  "byDevice": [{ "deviceId": "mac-uuid-xxxx", "clicks": 1297, "scroll": 6400, "distancePx": 5230000 }]
+}
+```
+
+`GET /api/v1/mouse/history?from=&to=&device=` 返回 `days: [{ day, clicks, clicksLeft, clicksRight, clicksMiddle, clicksOther, scroll, scrollUp, scrollDown, distancePx }]`，默认最近 30 天；没有鼠标数据的日期不会出现。
 
 ### 设备
 

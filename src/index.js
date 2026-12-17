@@ -17,6 +17,8 @@ import {
   leaderboardFor,
   listDevices,
   loginUser,
+  mouseFor,
+  mouseHistoryFor,
   normalizeDeviceId,
   pingDb,
   rotateApiKey,
@@ -24,7 +26,8 @@ import {
   summaryFor,
   touchDevice,
   upsertDayCombos,
-  upsertDayCounts
+  upsertDayCounts,
+  upsertDayMouse
 } from "./db.js";
 import { requireApiKey } from "./auth.js";
 
@@ -414,6 +417,40 @@ function parseDeviceQuery(c) {
   return normalizeDeviceId(raw);
 }
 
+/**
+ * Parse the optional heartbeat `mouse` object into flat stats (only provided fields).
+ * Returns { stats } (null when absent) or { error } when malformed.
+ * Shape: { clicks: {left,right,middle,other}, scroll: {up,down}, distancePx }
+ */
+function parseMouse(raw) {
+  if (raw == null) return { stats: null };
+  if (typeof raw !== "object" || Array.isArray(raw)) return { error: true };
+
+  const stats = {};
+  const take = (field, value) => {
+    if (value == null) return true;
+    const n = Number(value);
+    if (!Number.isFinite(n) || n < 0 || n > Number.MAX_SAFE_INTEGER) return false;
+    stats[field] = n;
+    return true;
+  };
+
+  const clicks = raw.clicks ?? {};
+  const scroll = raw.scroll ?? {};
+  if (typeof clicks !== "object" || typeof scroll !== "object") return { error: true };
+
+  const ok =
+    take("clicksLeft", clicks.left) &&
+    take("clicksRight", clicks.right) &&
+    take("clicksMiddle", clicks.middle) &&
+    take("clicksOther", clicks.other) &&
+    take("scrollUp", scroll.up) &&
+    take("scrollDown", scroll.down) &&
+    take("distancePx", raw.distancePx ?? raw.distance_px);
+  if (!ok) return { error: true };
+  return { stats: Object.keys(stats).length > 0 ? stats : null };
+}
+
 /** Client pushes absolute daily counts (WakaTime-like heartbeat batch). */
 api.post("/heartbeats", async (c) => {
   const user = c.get("user");
@@ -479,8 +516,13 @@ api.post("/heartbeats", async (c) => {
         .filter((item) => item.comboId && Number.isFinite(item.count) && item.count >= 0)
     : [];
 
-  if (keys.length === 0 && comboItems.length === 0) {
-    return c.json({ error: "invalid_body", message: "缺少按键或组合键数据" }, 400);
+  const mouse = parseMouse(body.mouse);
+  if (mouse.error) {
+    return c.json({ error: "invalid_mouse", message: "鼠标数据格式无效" }, 400);
+  }
+
+  if (keys.length === 0 && comboItems.length === 0 && !mouse.stats) {
+    return c.json({ error: "invalid_body", message: "缺少按键、组合键或鼠标数据" }, 400);
   }
 
   await touchDevice(user.id, deviceId, { deviceName, platform });
@@ -491,12 +533,16 @@ api.post("/heartbeats", async (c) => {
   if (comboItems.length > 0) {
     await upsertDayCombos(user.id, day, comboItems, deviceId);
   }
+  if (mouse.stats) {
+    await upsertDayMouse(user.id, day, mouse.stats, deviceId);
+  }
   const summary = await summaryFor(user.id, day, 10, deviceId);
   return c.json({
     ok: true,
     deviceId,
     synced: keys.length,
     synced_combos: comboItems.length,
+    synced_mouse: Boolean(mouse.stats),
     summary
   });
 });
@@ -534,6 +580,31 @@ api.get("/combos", async (c) => {
   return c.json(
     await combosFor(user.id, day, Number.isFinite(top) ? top : 20, deviceId)
   );
+});
+
+api.get("/mouse", async (c) => {
+  const user = c.get("user");
+  const day = c.req.query("day") || todayISO();
+  let deviceId;
+  try {
+    deviceId = parseDeviceQuery(c);
+  } catch {
+    return c.json({ error: "invalid_device_id", message: "device 参数无效" }, 400);
+  }
+  return c.json(await mouseFor(user.id, day, deviceId));
+});
+
+api.get("/mouse/history", async (c) => {
+  const user = c.get("user");
+  const to = c.req.query("to") || todayISO();
+  const from = c.req.query("from") || offsetDay(to, -29);
+  let deviceId;
+  try {
+    deviceId = parseDeviceQuery(c);
+  } catch {
+    return c.json({ error: "invalid_device_id", message: "device 参数无效" }, 400);
+  }
+  return c.json(await mouseHistoryFor(user.id, from, to, deviceId));
 });
 
 api.get("/counts", async (c) => {

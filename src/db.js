@@ -34,6 +34,11 @@ function combos() {
   return database.collection("daily_combo_counts");
 }
 
+function mouseStats() {
+  if (!database) throw new Error("Database not connected");
+  return database.collection("daily_mouse_stats");
+}
+
 function clientAuthCodes() {
   if (!database) throw new Error("Database not connected");
   return database.collection("client_auth_codes");
@@ -111,6 +116,8 @@ async function ensureIndexes() {
   );
   await combos().createIndex({ userId: 1, day: 1 });
   await combos().createIndex({ userId: 1, deviceId: 1, day: 1 });
+  await mouseStats().createIndex({ userId: 1, deviceId: 1, day: 1 }, { unique: true });
+  await mouseStats().createIndex({ userId: 1, day: 1 });
   await devices().createIndex({ userId: 1, deviceId: 1 }, { unique: true });
   await devices().createIndex({ userId: 1, lastSeenAt: -1 });
   // One-time desktop-client login codes expire on their own.
@@ -492,6 +499,122 @@ export async function upsertDayCombos(userId, day, items, deviceId = DEFAULT_DEV
 
   if (ops.length === 0) return;
   await combos().bulkWrite(ops, { ordered: false });
+}
+
+/** Numeric fields stored per device/day in `daily_mouse_stats`. */
+const MOUSE_FIELDS = [
+  "clicksLeft",
+  "clicksRight",
+  "clicksMiddle",
+  "clicksOther",
+  "scrollUp",
+  "scrollDown",
+  "distancePx"
+];
+
+/**
+ * Absolute snapshot of mouse totals for one device/day. Only fields present in
+ * `stats` are touched; each uses MAX so a stale/lower snapshot never rolls back.
+ */
+export async function upsertDayMouse(userId, day, stats, deviceId = DEFAULT_DEVICE_ID) {
+  const now = new Date().toISOString();
+  const $set = { userId, deviceId, day, updatedAt: now };
+  for (const field of MOUSE_FIELDS) {
+    if (stats[field] == null) continue;
+    const value = Math.floor(stats[field]);
+    $set[field] = { $max: [{ $ifNull: [`$${field}`, 0] }, value] };
+  }
+  await mouseStats().updateOne({ userId, deviceId, day }, [{ $set }], { upsert: true });
+}
+
+function mouseTotals(row = {}) {
+  const n = (v) => Number(v) || 0;
+  const left = n(row.clicksLeft);
+  const right = n(row.clicksRight);
+  const middle = n(row.clicksMiddle);
+  const other = n(row.clicksOther);
+  const up = n(row.scrollUp);
+  const down = n(row.scrollDown);
+  return {
+    clicks: { left, right, middle, other, total: left + right + middle + other },
+    scroll: { up, down, total: up + down },
+    distancePx: n(row.distancePx)
+  };
+}
+
+const MOUSE_SUM_GROUP = Object.fromEntries(
+  MOUSE_FIELDS.map((field) => [field, { $sum: `$${field}` }])
+);
+
+/** Mouse totals for one day, summed over devices (or one device), plus per-device split. */
+export async function mouseFor(userId, day, deviceId = null) {
+  const byDeviceRows = await mouseStats()
+    .aggregate([
+      { $match: { userId, day } },
+      { $group: { _id: "$deviceId", ...MOUSE_SUM_GROUP } }
+    ])
+    .toArray();
+
+  const byDevice = byDeviceRows
+    .map((row) => ({ deviceId: row._id || DEFAULT_DEVICE_ID, ...mouseTotals(row) }))
+    .sort((a, b) => b.clicks.total - a.clicks.total || (a.deviceId < b.deviceId ? -1 : 1));
+
+  const selected = deviceId
+    ? byDeviceRows.filter((row) => (row._id || DEFAULT_DEVICE_ID) === deviceId)
+    : byDeviceRows;
+  const sum = {};
+  for (const field of MOUSE_FIELDS) {
+    sum[field] = selected.reduce((acc, row) => acc + (Number(row[field]) || 0), 0);
+  }
+
+  return {
+    day,
+    deviceId: deviceId || null,
+    ...mouseTotals(sum),
+    byDevice: byDevice.map((row) => ({
+      deviceId: row.deviceId,
+      clicks: row.clicks.total,
+      scroll: row.scroll.total,
+      distancePx: row.distancePx
+    }))
+  };
+}
+
+export async function mouseHistoryFor(userId, from, to, deviceId = null) {
+  const rows = await mouseStats()
+    .aggregate([
+      {
+        $match: {
+          userId,
+          day: { $gte: from, $lte: to },
+          ...deviceMatch(deviceId)
+        }
+      },
+      { $group: { _id: "$day", ...MOUSE_SUM_GROUP } },
+      { $sort: { _id: 1 } }
+    ])
+    .toArray();
+
+  return {
+    from,
+    to,
+    deviceId: deviceId || null,
+    days: rows.map((row) => {
+      const t = mouseTotals(row);
+      return {
+        day: row._id,
+        clicks: t.clicks.total,
+        clicksLeft: t.clicks.left,
+        clicksRight: t.clicks.right,
+        clicksMiddle: t.clicks.middle,
+        clicksOther: t.clicks.other,
+        scroll: t.scroll.total,
+        scrollUp: t.scroll.up,
+        scrollDown: t.scroll.down,
+        distancePx: t.distancePx
+      };
+    })
+  };
 }
 
 export async function combosFor(userId, day, top = 20, deviceId = null) {
