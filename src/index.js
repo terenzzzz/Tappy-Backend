@@ -52,7 +52,7 @@ app.get("/", (c) =>
       login: "POST /api/v1/login",
       health: "GET /api/health",
       devices: "GET /api/v1/devices",
-      leaderboard: "GET /api/v1/leaderboard?period=day|week",
+      leaderboard: "GET /api/v1/leaderboard?period=day|week&metric=keyboard|mouse",
       client_auth: "POST /api/v1/client_auth/exchange",
       release: "GET /api/v1/releases/latest?platform=windows|macos",
       auth: "X-Api-Key / Bearer <api_key> / Bearer <session token>"
@@ -373,11 +373,22 @@ api.get("/leaderboard", async (c) => {
   if (!/^\d{4}-\d{2}-\d{2}$/.test(day)) {
     return c.json({ error: "invalid_day", message: "日期格式须为 YYYY-MM-DD" }, 400);
   }
+  const metric = c.req.query("metric") || "keyboard";
+  if (metric !== "keyboard" && metric !== "mouse") {
+    return c.json({ error: "invalid_metric", message: "metric 须为 keyboard 或 mouse" }, 400);
+  }
   const limit = Number(c.req.query("limit") || 50);
   const from = period === "week" ? offsetDay(day, -6) : day;
-  const result = await leaderboardFor(from, day, user.id, Number.isFinite(limit) ? limit : 50);
+  const result = await leaderboardFor(
+    from,
+    day,
+    user.id,
+    Number.isFinite(limit) ? limit : 50,
+    metric
+  );
   return c.json({
     period,
+    metric,
     ...result,
     leaderboard: getLeaderboardSettings(user)
   });
@@ -420,7 +431,7 @@ function parseDeviceQuery(c) {
 /**
  * Parse the optional heartbeat `mouse` object into flat stats (only provided fields).
  * Returns { stats } (null when absent) or { error } when malformed.
- * Shape: { clicks: {left,right,middle,other}, scroll: {up,down}, distancePx }
+ * Shape: { clicks: {left,right,middle,back,forward,other}, scroll: {up,down}, distancePx }
  */
 function parseMouse(raw) {
   if (raw == null) return { stats: null };
@@ -443,6 +454,8 @@ function parseMouse(raw) {
     take("clicksLeft", clicks.left) &&
     take("clicksRight", clicks.right) &&
     take("clicksMiddle", clicks.middle) &&
+    take("clicksBack", clicks.back) &&
+    take("clicksForward", clicks.forward) &&
     take("clicksOther", clicks.other) &&
     take("scrollUp", scroll.up) &&
     take("scrollDown", scroll.down) &&

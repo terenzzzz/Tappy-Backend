@@ -506,6 +506,8 @@ const MOUSE_FIELDS = [
   "clicksLeft",
   "clicksRight",
   "clicksMiddle",
+  "clicksBack",
+  "clicksForward",
   "clicksOther",
   "scrollUp",
   "scrollDown",
@@ -532,11 +534,21 @@ function mouseTotals(row = {}) {
   const left = n(row.clicksLeft);
   const right = n(row.clicksRight);
   const middle = n(row.clicksMiddle);
+  const back = n(row.clicksBack);
+  const forward = n(row.clicksForward);
   const other = n(row.clicksOther);
   const up = n(row.scrollUp);
   const down = n(row.scrollDown);
   return {
-    clicks: { left, right, middle, other, total: left + right + middle + other },
+    clicks: {
+      left,
+      right,
+      middle,
+      back,
+      forward,
+      other,
+      total: left + right + middle + back + forward + other
+    },
     scroll: { up, down, total: up + down },
     distancePx: n(row.distancePx)
   };
@@ -607,6 +619,8 @@ export async function mouseHistoryFor(userId, from, to, deviceId = null) {
         clicksLeft: t.clicks.left,
         clicksRight: t.clicks.right,
         clicksMiddle: t.clicks.middle,
+        clicksBack: t.clicks.back,
+        clicksForward: t.clicks.forward,
         clicksOther: t.clicks.other,
         scroll: t.scroll.total,
         scrollUp: t.scroll.up,
@@ -839,10 +853,11 @@ function anonymousAlias(userId) {
 }
 
 /**
- * Keystroke totals over [from, to] across opted-in users only.
+ * Keystroke (metric "keyboard") or mouse click (metric "mouse") totals over [from, to]
+ * across opted-in users only.
  * Never exposes user ids; anonymous users get a stable alias instead of their username.
  */
-export async function leaderboardFor(from, to, meId, limit = 50) {
+export async function leaderboardFor(from, to, meId, limit = 50, metric = "keyboard") {
   const participants = await users()
     .find(
       { leaderboardOptIn: true },
@@ -853,15 +868,28 @@ export async function leaderboardFor(from, to, meId, limit = 50) {
   const empty = { from, to, participants: 0, entries: [], me: null };
   if (participants.length === 0) return empty;
 
-  const totals = await counts()
-    .aggregate([
-      {
-        $match: {
-          userId: { $in: participants.map((p) => p._id) },
-          day: { $gte: from, $lte: to }
+  const match = {
+    userId: { $in: participants.map((p) => p._id) },
+    day: { $gte: from, $lte: to }
+  };
+  const totalExpr =
+    metric === "mouse"
+      ? {
+          $add: [
+            { $ifNull: ["$clicksLeft", 0] },
+            { $ifNull: ["$clicksRight", 0] },
+            { $ifNull: ["$clicksMiddle", 0] },
+            { $ifNull: ["$clicksBack", 0] },
+            { $ifNull: ["$clicksForward", 0] },
+            { $ifNull: ["$clicksOther", 0] }
+          ]
         }
-      },
-      { $group: { _id: "$userId", total: { $sum: "$count" } } },
+      : "$count";
+  const source = metric === "mouse" ? mouseStats() : counts();
+  const totals = await source
+    .aggregate([
+      { $match: match },
+      { $group: { _id: "$userId", total: { $sum: totalExpr } } },
       { $match: { total: { $gt: 0 } } }
     ])
     .toArray();

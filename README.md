@@ -59,7 +59,7 @@ npm start
 | `GET` | `/api/v1/users/current/api_key` | 查询当前 API Key（登录后可重复查看） |
 | `POST` | `/api/v1/users/current/api_key/rotate` | 轮换 API Key |
 | `POST` | `/api/v1/users/current/leaderboard` | 设置排行榜偏好：`{"opt_in": bool, "anonymous": bool}`（可只传一项） |
-| `GET` | `/api/v1/leaderboard?period=day\|week&day=&limit=` | 排行榜（仅包含已加入的用户） |
+| `GET` | `/api/v1/leaderboard?period=day\|week&metric=keyboard\|mouse&day=&limit=` | 排行榜（仅包含已加入的用户） |
 | `POST` | `/api/v1/client_auth` | 客户端登录授权·第 1 步（网页 `/connect` 调用，需会话 token） |
 | `POST` | `/api/v1/client_auth/exchange` | 客户端登录授权·第 2 步：用一次性 `code` 换 API Key（公开） |
 | `POST` | `/api/v1/heartbeats` | 上传某日按键 / 组合键 / 鼠标快照（含 `deviceId`） |
@@ -102,13 +102,14 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
   "day": "2026-12-17",
   "deviceId": "mac-uuid-xxxx",
   "mouse": {
-    "clicks": { "left": 1200, "right": 80, "middle": 5, "other": 12 },
+    "clicks": { "left": 1200, "right": 80, "middle": 5, "back": 30, "forward": 14, "other": 0 },
     "scroll": { "up": 3000, "down": 3400 },
     "distancePx": 5230000
   }
 }
 ```
 
+- `clicks` 各键：`left` 左键、`right` 右键、`middle` 中键（滚轮按下）、`back` / `forward` 侧键后退 / 前进（按钮 4 / 5）、`other` 其余按键；总数 `total` 为六项之和。
 - 数值必须是非负数，否则返回 `400 invalid_mouse`；小数会向下取整。`distance_px` 也可作为 `distancePx` 的别名。
 - 存储在 `daily_mouse_stats`，唯一键 `userId + deviceId + day`；同设备同日按字段取 `$max`，较小的旧快照不会回退；跨设备查询求和。
 - 只保存聚合计数，**不保存**点击坐标或移动轨迹。
@@ -120,14 +121,14 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
 {
   "day": "2026-12-17",
   "deviceId": null,
-  "clicks": { "left": 1200, "right": 80, "middle": 5, "other": 12, "total": 1297 },
+  "clicks": { "left": 1200, "right": 80, "middle": 5, "back": 30, "forward": 14, "other": 0, "total": 1329 },
   "scroll": { "up": 3000, "down": 3400, "total": 6400 },
   "distancePx": 5230000,
   "byDevice": [{ "deviceId": "mac-uuid-xxxx", "clicks": 1297, "scroll": 6400, "distancePx": 5230000 }]
 }
 ```
 
-`GET /api/v1/mouse/history?from=&to=&device=` 返回 `days: [{ day, clicks, clicksLeft, clicksRight, clicksMiddle, clicksOther, scroll, scrollUp, scrollDown, distancePx }]`，默认最近 30 天；没有鼠标数据的日期不会出现。
+`GET /api/v1/mouse/history?from=&to=&device=` 返回 `days: [{ day, clicks, clicksLeft, clicksRight, clicksMiddle, clicksBack, clicksForward, clicksOther, scroll, scrollUp, scrollDown, distancePx }]`，默认最近 30 天；没有鼠标数据的日期不会出现。
 
 ### 设备
 
@@ -159,7 +160,7 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
 
 - **默认不参与**：用户需主动 `opt_in: true` 才会出现在榜单；`anonymous` 默认为 `true`。偏好存放在 `users.leaderboardOptIn` / `users.leaderboardAnonymous`，`GET /api/v1/users/current` 会在 `leaderboard` 字段里返回。
 - `period=day`（默认）统计 `day` 当天；`period=week` 统计以 `day` 结尾的最近 7 天（含当天）。`day` 省略时取服务器今天，网页端会传浏览器本地日期以与上报的 `day` 对齐。
-- 总数为各键 `count` 之和（与 `summary.total` 同口径，不含组合键）；总数为 0 的用户不上榜。次数相同并列同一名次（1, 2, 2, 4）。
+- `metric=keyboard`（默认）：总数为各键 `count` 之和（与 `summary.total` 同口径，不含组合键）；`metric=mouse`：总数为各设备、各天点击数之和（左 / 右 / 中 / 前进 / 后退 / 其他，不含滚轮与移动距离），取自 `daily_mouse_stats`；其他取值返回 `400 invalid_metric`，响应里会带回 `metric`。总数为 0 的用户不上榜。次数相同并列同一名次（1, 2, 2, 4）。
 - 匿名用户显示为稳定别名 `匿名用户 #XXXX`（由 `userId` 经 HMAC 派生，不可反推），非匿名显示用户名。响应**不含**任何用户 id。
 - `limit` 默认 50、最大 100；`me` 返回当前用户自己的名次（已加入且有数据时），即使不在前 N 名内。
 
