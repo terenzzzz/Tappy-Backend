@@ -55,6 +55,7 @@ app.get("/", (c) =>
       leaderboard: "GET /api/v1/leaderboard?period=day|week&metric=keyboard|mouse",
       client_auth: "POST /api/v1/client_auth/exchange",
       release: "GET /api/v1/releases/latest?platform=windows|macos",
+      releases: "GET /api/v1/releases",
       auth: "X-Api-Key / Bearer <api_key> / Bearer <session token>"
     }
   })
@@ -83,25 +84,45 @@ app.get("/api/health", async (c) => {
   );
 });
 
-/** Public. Desktop clients compare this with their own version and prompt to download. */
-app.get("/api/v1/releases/latest", (c) => {
-  const platform = String(c.req.query("platform") || "").trim();
+/** Public. Valid release for a platform, or an { error } describing why there is none. */
+function resolveRelease(platform) {
   const release = releaseFor(platform);
   if (!release) {
-    return c.json({ error: "unknown_platform", message: "platform 须为 windows 或 macos" }, 400);
+    return { status: 400, error: "unknown_platform", message: "platform 须为 windows 或 macos" };
   }
   if (!release.version || !release.url) {
-    return c.json({ error: "no_release", message: "尚未发布该平台的版本" }, 404);
+    return { status: 404, error: "no_release", message: "尚未发布该平台的版本" };
   }
   if (!isReleaseVersion(release.version) || !isPublicHttpUrl(release.url)) {
-    return c.json({ error: "invalid_release", message: "版本号或下载地址无效" }, 500);
+    return { status: 500, error: "invalid_release", message: "版本号或下载地址无效" };
   }
-  return c.json({
-    platform,
-    version: release.version,
-    url: release.url,
-    notes: release.notes.slice(0, 200)
-  });
+  return {
+    release: {
+      platform,
+      version: release.version,
+      url: release.url,
+      notes: release.notes.slice(0, 200)
+    }
+  };
+}
+
+/** Desktop clients compare this with their own version and prompt to download. */
+app.get("/api/v1/releases/latest", (c) => {
+  const platform = String(c.req.query("platform") || "").trim();
+  const result = resolveRelease(platform);
+  if (result.error) {
+    return c.json({ error: result.error, message: result.message }, result.status);
+  }
+  return c.json(result.release);
+});
+
+/**
+ * Public. Latest version / download URL for every platform in one call (used by the website).
+ * A platform without a valid release is `null`.
+ */
+app.get("/api/v1/releases", (c) => {
+  const pick = (platform) => resolveRelease(platform).release ?? null;
+  return c.json({ windows: pick("windows"), macos: pick("macos") });
 });
 
 function releaseFor(platform) {

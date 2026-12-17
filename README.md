@@ -62,6 +62,8 @@ npm start
 | `GET` | `/api/v1/leaderboard?period=day\|week&metric=keyboard\|mouse&day=&limit=` | 排行榜（仅包含已加入的用户） |
 | `POST` | `/api/v1/client_auth` | 客户端登录授权·第 1 步（网页 `/connect` 调用，需会话 token） |
 | `POST` | `/api/v1/client_auth/exchange` | 客户端登录授权·第 2 步：用一次性 `code` 换 API Key（公开） |
+| `GET` | `/api/v1/releases/latest?platform=windows\|macos` | 某平台最新版本（公开，供桌面客户端检查更新）；未配置返回 `404 no_release` |
+| `GET` | `/api/v1/releases` | 两个平台的最新版本 `{ windows, macos }`（公开，供网页下载按钮使用）；未配置的平台为 `null` |
 | `POST` | `/api/v1/heartbeats` | 上传某日按键 / 组合键 / 鼠标快照（含 `deviceId`） |
 | `GET` | `/api/v1/devices` | 本账号已上报过的设备列表（含名称、平台、最近上报时间） |
 | `GET` | `/api/v1/summary?day=&device=` | 当日汇总（可按设备） |
@@ -330,3 +332,18 @@ curl -s http://127.0.0.1:3847/api/v1/login \
   -H 'Content-Type: application/json' \
   -d '{"username":"alice@example.com","password":"secret123"}'
 ```
+
+## 客户端版本发布
+
+版本信息统一配置在 `.env`，客户端检查更新与网页下载按钮共用同一份：
+
+```
+RELEASE_MACOS_VERSION=1.1.0
+RELEASE_MACOS_URL=https://github.com/…/Tappy-1.1.0.dmg
+RELEASE_MACOS_NOTES=更新说明（最多 200 字）
+RELEASE_WINDOWS_VERSION=
+RELEASE_WINDOWS_URL=
+RELEASE_WINDOWS_NOTES=
+```
+
+`version` 须为 `x.y.z`，`url` 须为 http(s) 地址。发新版本只需改这里并重启后端（`pm2 restart tappy-api`）。
