@@ -104,14 +104,15 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
   "day": "2026-12-17",
   "deviceId": "mac-uuid-xxxx",
   "mouse": {
-    "clicks": { "left": 1200, "right": 80, "middle": 5, "back": 30, "forward": 14, "other": 0 },
+    "clicks": { "left": 1200, "right": 80, "middle": 5, "back": 30, "forward": 14, "other": 0, "double": 86 },
     "scroll": { "up": 3000, "down": 3400 },
     "distancePx": 5230000
   }
 }
 ```
 
-- `clicks` 各键：`left` 左键、`right` 右键、`middle` 中键（滚轮按下）、`back` / `forward` 侧键后退 / 前进（按钮 4 / 5）、`other` 其余按键；总数 `total` 为六项之和。
+- `clicks` 各键：`left` 左键、`right` 右键、`middle` 中键（滚轮按下）、`back` / `forward` 侧键后退 / 前进（按钮 4 / 5）、`other` 其余按键；总数 `total` 为这六项之和。
+- `clicks.double`（可选）：左键**双击次数**（一次双击计 1）。由客户端按时间窗判定后上报；两次单击仍计入 `left`，因此 `double` **不计入** `total`。也可用顶层别名 `doubleClicks` / `double_clicks`。
 - 数值必须是非负数，否则返回 `400 invalid_mouse`；小数会向下取整。`distance_px` 也可作为 `distancePx` 的别名。
 - 存储在 `daily_mouse_stats`，唯一键 `userId + deviceId + day`；同设备同日按字段取 `$max`，较小的旧快照不会回退；跨设备查询求和。
 - 只保存聚合计数，**不保存**点击坐标或移动轨迹。
@@ -123,14 +124,14 @@ curl -s http://127.0.0.1:3847/api/v1/heartbeats \
 {
   "day": "2026-12-17",
   "deviceId": null,
-  "clicks": { "left": 1200, "right": 80, "middle": 5, "back": 30, "forward": 14, "other": 0, "total": 1329 },
+  "clicks": { "left": 1200, "right": 80, "middle": 5, "back": 30, "forward": 14, "other": 0, "double": 86, "total": 1329 },
   "scroll": { "up": 3000, "down": 3400, "total": 6400 },
   "distancePx": 5230000,
   "byDevice": [{ "deviceId": "mac-uuid-xxxx", "clicks": 1297, "scroll": 6400, "distancePx": 5230000 }]
 }
 ```
 
-`GET /api/v1/mouse/history?from=&to=&device=` 返回 `days: [{ day, clicks, clicksLeft, clicksRight, clicksMiddle, clicksBack, clicksForward, clicksOther, scroll, scrollUp, scrollDown, distancePx }]`，默认最近 30 天；没有鼠标数据的日期不会出现。
+`GET /api/v1/mouse/history?from=&to=&device=` 返回 `days: [{ day, clicks, clicksLeft, clicksRight, clicksMiddle, clicksBack, clicksForward, clicksOther, clicksDouble, scroll, scrollUp, scrollDown, distancePx }]`，默认最近 30 天；没有鼠标数据的日期不会出现。
 
 ### 设备
 

@@ -509,6 +509,7 @@ const MOUSE_FIELDS = [
   "clicksBack",
   "clicksForward",
   "clicksOther",
+  "clicksDouble",
   "scrollUp",
   "scrollDown",
   "distancePx"
@@ -537,6 +538,7 @@ function mouseTotals(row = {}) {
   const back = n(row.clicksBack);
   const forward = n(row.clicksForward);
   const other = n(row.clicksOther);
+  const dbl = n(row.clicksDouble);
   const up = n(row.scrollUp);
   const down = n(row.scrollDown);
   return {
@@ -547,6 +549,8 @@ function mouseTotals(row = {}) {
       back,
       forward,
       other,
+      // Derived: each double-click is already two left clicks; keep it out of `total`.
+      double: dbl,
       total: left + right + middle + back + forward + other
     },
     scroll: { up, down, total: up + down },
@@ -622,6 +626,7 @@ export async function mouseHistoryFor(userId, from, to, deviceId = null) {
         clicksBack: t.clicks.back,
         clicksForward: t.clicks.forward,
         clicksOther: t.clicks.other,
+        clicksDouble: t.clicks.double,
         scroll: t.scroll.total,
         scrollUp: t.scroll.up,
         scrollDown: t.scroll.down,

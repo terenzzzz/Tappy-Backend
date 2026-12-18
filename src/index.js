@@ -452,7 +452,8 @@ function parseDeviceQuery(c) {
 /**
  * Parse the optional heartbeat `mouse` object into flat stats (only provided fields).
  * Returns { stats } (null when absent) or { error } when malformed.
- * Shape: { clicks: {left,right,middle,back,forward,other}, scroll: {up,down}, distancePx }
+ * Shape: { clicks: {left,right,middle,back,forward,other,double}, scroll: {up,down}, distancePx }
+ * `double` is a derived count (left-button double-clicks); not part of clicks.total.
  */
 function parseMouse(raw) {
   if (raw == null) return { stats: null };
@@ -478,6 +479,7 @@ function parseMouse(raw) {
     take("clicksBack", clicks.back) &&
     take("clicksForward", clicks.forward) &&
     take("clicksOther", clicks.other) &&
+    take("clicksDouble", clicks.double ?? raw.doubleClicks ?? raw.double_clicks) &&
     take("scrollUp", scroll.up) &&
     take("scrollDown", scroll.down) &&
     take("distancePx", raw.distancePx ?? raw.distance_px);
